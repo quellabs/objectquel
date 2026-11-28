@@ -63,7 +63,7 @@
 			}
 			
 			// Convert string date to \DateTime using the "Y-m-d" format
-			$date = \DateTime::createFromFormat("Y-m-d", $value, $timezone);
+			$date = \DateTime::createFromFormat("!Y-m-d", $value, $timezone);
 			return $date !== false ? $date : null;
 		}
 		
