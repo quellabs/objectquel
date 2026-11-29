@@ -8,6 +8,8 @@
 	use Quellabs\ObjectQuel\ObjectQuel\Helpers\SqlDialect\SqlIdentifierQuoter;
 	use Quellabs\ObjectQuel\EntityStore;
 	use Quellabs\ObjectQuel\Execution\ExecutionContext;
+	use Quellabs\ObjectQuel\Execution\Helpers\ConditionEvaluator;
+	use Quellabs\ObjectQuel\Execution\Helpers\JsonSourceLoader;
 	use Quellabs\ObjectQuel\Planner\ExecutionStageInterface;
 	use Quellabs\ObjectQuel\Planner\TempTableStage;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIdentifier;
@@ -48,9 +50,10 @@
 	 *   Each column's SQL type is resolved from the source entity's declared @Column
 	 *   type via EntityStore metadata, when the projected value is a plain entity
 	 *   property reference. A JSON-source field has no declared type, so it is typed
-	 *   from its non-null result values. Everything else (function calls, computed
-	 *   expressions, literals), and a JSON field with no values or mixed kinds,
-	 *   falls back to VARCHAR(255).
+	 *   from its non-null result values, or from its values in the whole source when
+	 *   the result has none. Everything else (function calls, computed expressions,
+	 *   literals), and a JSON field with no values anywhere or mixed kinds, falls back
+	 *   to VARCHAR(255).
 	 *
 	 * Batch size:
 	 *   Rows are inserted in batches of INSERT_BATCH_SIZE to avoid hitting
@@ -91,6 +94,12 @@
 		private SqlIdentifierQuoter $identifierQuoter;
 
 		/**
+		 * Reads JSON sources when a JSON field has no values in the subquery result.
+		 * @var JsonSourceLoader
+		 */
+		private JsonSourceLoader $jsonSourceLoader;
+
+		/**
 		 * Names of temporary tables created during this execution, registered for cleanup.
 		 * These are physical names (see DDLTypeMapper::getTempTableName()),
 		 * not the logical range table name.
@@ -109,6 +118,7 @@
 			$this->entityStore = $entityStore;
 			$this->ddlTypeMapper = new DDLTypeMapper($platform);
 			$this->identifierQuoter = new SqlIdentifierQuoter($platform);
+			$this->jsonSourceLoader = new JsonSourceLoader();
 		}
 		
 		/**
@@ -219,12 +229,13 @@
 		 */
 		private function resolveColumnTypes(AstRetrieve $query, array $rows): array {
 			$types = [];
+			$loadedSources = [];
 
 			foreach ($query->getValues() as $value) {
 				$expression = $value->getExpression();
 
-				if ($this->isJsonSourceField($expression)) {
-					$type = $this->inferColumnTypeFromValues($rows, $value->getName());
+				if ($expression instanceof AstIdentifier && $this->isJsonSourceField($expression)) {
+					$type = $this->resolveJsonFieldType($expression, array_column($rows, $value->getName()), $loadedSources);
 				} else {
 					$type = $this->resolveColumnType($expression);
 				}
@@ -239,11 +250,41 @@
 
 		/**
 		 * Returns true when the expression is a field of a JSON-source range, which has no declared type.
-		 * @param AstInterface $expression
+		 * @param AstIdentifier $identifier
 		 * @return bool
 		 */
-		private function isJsonSourceField(AstInterface $expression): bool {
-			return $expression instanceof AstIdentifier && $expression->getSourceRange() instanceof AstRangeJsonSource;
+		private function isJsonSourceField(AstIdentifier $identifier): bool {
+			return $identifier->getSourceRange() instanceof AstRangeJsonSource;
+		}
+
+		/**
+		 * Types a JSON-source field by its values in the result, or by its values in the whole source when the result has none.
+		 * The source fallback keeps an empty or all-null column comparable with typed columns.
+		 * @param AstIdentifier $field
+		 * @param list<mixed> $resultValues The field's values in the subquery result
+		 * @param array<string, list<array<string, mixed>>> $loadedSources Source rows by range name, filled on first use
+		 * @return string|null
+		 * @throws QuelException
+		 */
+		private function resolveJsonFieldType(AstIdentifier $field, array $resultValues, array &$loadedSources): ?string {
+			$nonNullValues = array_filter($resultValues, fn(mixed $value): bool => $value !== null);
+
+			if (!empty($nonNullValues)) {
+				return $this->inferColumnTypeFromValues($nonNullValues);
+			}
+
+			$range = $field->getSourceRange();
+			assert($range instanceof AstRangeJsonSource);
+
+			$loadedSources[$range->getName()] ??= $this->jsonSourceLoader->load($range);
+			$contents = $loadedSources[$range->getName()];
+			$sourceValues = [];
+
+			foreach ($contents as $row) {
+				$sourceValues[] = ConditionEvaluator::evaluate($field, $contents, $row, []);
+			}
+
+			return $this->inferColumnTypeFromValues($sourceValues);
 		}
 
 		/**
@@ -286,16 +327,13 @@
 
 		/**
 		 * Derives a column's SQL type from the PHP types of its non-null values.
-		 * @param list<array<string, mixed>> $rows
-		 * @param string $column
+		 * @param array<mixed> $values
 		 * @return string|null The SQL type, or null when there are no values or their kinds don't share a type
 		 */
-		private function inferColumnTypeFromValues(array $rows, string $column): ?string {
+		private function inferColumnTypeFromValues(array $values): ?string {
 			$kinds = [];
 
-			foreach ($rows as $row) {
-				$value = $row[$column] ?? null;
-
+			foreach ($values as $value) {
 				if ($value !== null) {
 					$kinds[get_debug_type($value)] = true;
 				}
