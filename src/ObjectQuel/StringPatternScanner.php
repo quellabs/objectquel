@@ -27,12 +27,19 @@
 		/** Byte offset of the unescaped [ of the class being scanned, or null outside a class */
 		private ?int $classStart = null;
 
+		/** @var array<int, true> Byte offsets of escaped characters in the class being scanned */
+		private array $escapedClassOffsets = [];
+
 		/**
 		 * Appends a character produced by an escape sequence; it never has pattern meaning.
 		 * @param string $character Decoded character
 		 * @return void
 		 */
 		public function appendEscaped(string $character): void {
+			if ($this->classStart !== null) {
+				$this->escapedClassOffsets[strlen($this->value)] = true;
+			}
+
 			$this->value .= $character;
 		}
 
@@ -55,6 +62,7 @@
 				$this->wildcardOffsets[] = strlen($this->value);
 			} elseif ($byte === '[') {
 				$this->classStart = strlen($this->value);
+				$this->escapedClassOffsets = [];
 			}
 
 			$this->value .= $byte;
@@ -111,7 +119,7 @@
 		private function closeClass(int $start): void {
 			$this->classStart = null;
 
-			$characters = $this->parseMembers(substr($this->value, $start + 1));
+			$characters = $this->parseMembers(substr($this->value, $start + 1), $start + 1);
 
 			if ($characters !== null) {
 				$this->characterClasses[] = new CharacterClass($start, strlen($this->value) + 1, $characters);
@@ -119,28 +127,32 @@
 		}
 
 		/**
-		 * Expands class members into distinct characters; a - between two members forms a range, a leading or trailing - is literal.
+		 * Expands class members into distinct characters; a - between two unescaped members forms a range, an escaped member is always literal.
 		 * @param string $members Text between [ and ]
+		 * @param int $membersStart Byte offset of the members in the value
 		 * @return list<string>|null Null when the members are invalid
 		 */
-		private function parseMembers(string $members): ?array {
-			$characters = preg_split('//u', $members, -1, PREG_SPLIT_NO_EMPTY);
+		private function parseMembers(string $members, int $membersStart): ?array {
+			$split = preg_split('//u', $members, -1, PREG_SPLIT_NO_EMPTY | PREG_SPLIT_OFFSET_CAPTURE);
 
-			if ($characters === false) {
+			if ($split === false) {
 				$this->recordError('Invalid UTF-8 in character class');
 				return null;
 			}
 
-			if ($characters === []) {
+			if ($split === []) {
 				$this->recordError('Empty character class');
 				return null;
 			}
 
+			$characters = array_column($split, 0);
+			$escaped = array_map(fn(array $piece): bool => isset($this->escapedClassOffsets[$membersStart + $piece[1]]), $split);
 			$result = [];
 			$count = count($characters);
+			$previousWasRange = false;
 
 			for ($i = 0; $i < $count; $i++) {
-				if ($i + 2 < $count && $characters[$i + 1] === '-') {
+				if ($i + 2 < $count && !$escaped[$i] && $characters[$i + 1] === '-' && !$escaped[$i + 1] && !$escaped[$i + 2]) {
 					$range = $this->expandRange($characters[$i], $characters[$i + 2]);
 
 					if ($range === null) {
@@ -149,16 +161,18 @@
 
 					array_push($result, ...$range);
 					$i += 2;
+					$previousWasRange = true;
 					continue;
 				}
 
-				// A - that is neither first nor last and did not form a range follows a range, as in [a-c-e]
-				if ($characters[$i] === '-' && $i > 0 && $i < $count - 1) {
+				// An unescaped - directly after a range is ambiguous, as in [a-c-e]
+				if ($characters[$i] === '-' && !$escaped[$i] && $previousWasRange && $i < $count - 1) {
 					$this->recordError("Ambiguous '-' in character class; put a literal - first or last");
 					return null;
 				}
 
 				$result[] = $characters[$i];
+				$previousWasRange = false;
 			}
 
 			return array_values(array_unique($result));

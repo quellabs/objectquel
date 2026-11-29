@@ -19,6 +19,9 @@
 		/** Characters escaped inside a bracket class, valid in T-SQL LIKE, ICU, PCRE and PostgreSQL regexes */
 		private const string CLASS_SPECIAL_CHARS = '\\]^-[';
 
+		/** Characters escaped inside a regex class; / is added so the class also fits a /-delimited PHP pattern */
+		private const string REGEX_CLASS_SPECIAL_CHARS = self::CLASS_SPECIAL_CHARS . '/';
+
 		/** Regex metacharacters escaped outside a class; / is included so the body also fits a /-delimited PHP pattern */
 		private const string REGEX_SPECIAL_CHARS = '.^$|()[]{}*+?\\/';
 
@@ -46,7 +49,7 @@
 				$string,
 				['*' => '%', '?' => '_'],
 				fn(string $byte): string => self::escape($byte, self::LIKE_SPECIAL_CHARS),
-				fn(CharacterClass $class): string => self::bracketClass($class->getCharacters())
+				fn(CharacterClass $class): string => self::bracketClass($class->getCharacters(), self::CLASS_SPECIAL_CHARS)
 			);
 		}
 
@@ -74,7 +77,7 @@
 				$string,
 				['*' => '.*', '?' => '.'],
 				fn(string $byte): string => self::escape($byte, self::REGEX_SPECIAL_CHARS),
-				fn(CharacterClass $class): string => self::bracketClass($class->getCharacters())
+				fn(CharacterClass $class): string => self::bracketClass($class->getCharacters(), self::REGEX_CLASS_SPECIAL_CHARS)
 			);
 		}
 
@@ -132,13 +135,14 @@
 		/**
 		 * Builds a [...] class with each special member backslash-escaped.
 		 * @param list<string> $characters Members of the class
+		 * @param string $specialChars Members that need escaping
 		 * @return string
 		 */
-		private static function bracketClass(array $characters): string {
+		private static function bracketClass(array $characters, string $specialChars): string {
 			$members = '';
 
 			foreach ($characters as $character) {
-				$members .= self::escape($character, self::CLASS_SPECIAL_CHARS);
+				$members .= self::escape($character, $specialChars);
 			}
 
 			return '[' . $members . ']';

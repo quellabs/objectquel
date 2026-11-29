@@ -1013,8 +1013,17 @@
 		 * @param AstInterface $left The tested operand
 		 * @param string $leftResult Already-generated SQL for the tested operand
 		 * @return string Parenthesized SQL condition
+		 * @throws \RuntimeException On MySQL before 8.0
 		 */
 		private function buildClassRegexMatch(AstString $pattern, AstInterface $left, string $leftResult): string {
+			// MySQL before 8.0 has only the byte-wise Henry Spencer REGEXP, which rejects (?s) and \z and reads \ inside a class literally
+			if ($this->platform->getDatabaseType() === 'mysql' && !$this->platform->supportsRegexpLike()) {
+				throw new \RuntimeException(
+					'Character classes in string patterns require MySQL 8.0 or later; ' .
+					'escape a literal [ or ] with a backslash.'
+				);
+			}
+
 			$body = WildcardPattern::toRegexBody($pattern);
 
 			// PostgreSQL's $ only matches at the very end and . already matches newlines; ICU and PCRE need (?s) and \z for that
