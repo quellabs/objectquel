@@ -153,6 +153,19 @@
 				fn(string $value): string => $this->identifierQuoter->quoteStringLiteral($value)
 			);
 		}
+
+		/**
+		 * Returns a double-precision floating-point column type; the abstract 'float' type is single precision on most engines.
+		 * @return string
+		 */
+		public function getTempTableDoubleType(): string {
+			return match ($this->platform->getDatabaseType()) {
+				'pgsql'  => 'DOUBLE PRECISION',
+				'sqlite' => 'REAL',
+				'sqlsrv' => 'FLOAT',
+				default  => 'DOUBLE'
+			};
+		}
 		
 		
 		
