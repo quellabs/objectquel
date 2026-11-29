@@ -129,21 +129,15 @@
 					}
 				}
 				
-				// Optimisation: skip the join machinery when only one result-producing stage ran
+				// Skip the join machinery when only one result-producing stage ran
 				if (count($intermediateResults) === 1) {
-					return current($intermediateResults);
+					$combinedResult = current($intermediateResults);
+				} else {
+					$combinedResult = $this->combineResults($plan, $intermediateResults);
 				}
-				
-				// Combine all intermediate results into a single final result
-				$combinedResult = $this->combineResults($plan, $intermediateResults);
 
-				// Per-stage conditions (ConditionFilter) are only a safe
-				// over-approximation once ranges are split across stages — e.g. a
-				// database range OR-ed with a JSON-source range — so re-apply the
-				// complete, unsplit WHERE condition now that every range's columns
-				// are present on the joined row, narrowing the possibly-over-fetched
-				// result back down to exactly the correct rows.
-				return $this->applyOriginalConditions($plan, $combinedResult, $stagesInOrder[0]->getStaticParams());
+				// Apply the WHERE chunks the database stage could not enforce, now that every range's columns are on the row
+				return $this->applyResidualConditions($plan, $combinedResult, $stagesInOrder[0]->getStaticParams());
 			} finally {
 				// Always clean up temp tables, whether execution succeeded or failed.
 				$this->tempTableExecutor->cleanup();
@@ -278,21 +272,15 @@
 		}
 
 		/**
-		 * Re-applies the plan's complete, unsplit WHERE condition to the joined
-		 * result of every stage. Each stage's own condition (built by
-		 * ConditionFilter) is only a safe over-approximation once ranges are
-		 * split across stages — see ExecutionPlan::$originalConditions — so this
-		 * is what narrows the combined result back down to exactly the rows the
-		 * original query asked for, independent of how aggressively any single
-		 * stage could push its share of the condition down.
+		 * Filters the combined result by the WHERE chunks no database stage enforced.
 		 * @param ExecutionPlan $plan
 		 * @param list<array<string, mixed>> $combinedResult
 		 * @param array<string, mixed> $staticParams
 		 * @return list<array<string, mixed>>
 		 * @throws QuelException
 		 */
-		private function applyOriginalConditions(ExecutionPlan $plan, array $combinedResult, array $staticParams): array {
-			$conditions = $plan->getOriginalConditions();
+		private function applyResidualConditions(ExecutionPlan $plan, array $combinedResult, array $staticParams): array {
+			$conditions = $plan->getResidualConditions();
 
 			if ($conditions === null) {
 				return $combinedResult;

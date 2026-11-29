@@ -12,6 +12,7 @@
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeDatabase;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeJsonSource;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRetrieve;
+	use Quellabs\ObjectQuel\ObjectQuel\AstInterface;
 	use Quellabs\ObjectQuel\Exception\QuelException;
 	use Quellabs\ObjectQuel\Planner\QueryPlan\PlanLogInterface;
 	use Quellabs\ObjectQuel\Planner\QueryPlan\NullPlanLog;
@@ -35,15 +36,19 @@
 		/** @var ConditionAnalyzer */
 		private ConditionAnalyzer $analyzer;
 		
+		/** @var ConditionFilter */
+		private ConditionFilter $filter;
+
 		/** @var StageFactory */
 		private StageFactory $stageFactory;
-		
+
 		/**
 		 * Constructor
 		 */
 		public function __construct() {
 			$this->analyzer = new ConditionAnalyzer();
-			$this->stageFactory = new StageFactory($this->analyzer, new ConditionFilter($this->analyzer));
+			$this->filter = new ConditionFilter($this->analyzer);
+			$this->stageFactory = new StageFactory($this->analyzer, $this->filter);
 		}
 		
 		/**
@@ -71,11 +76,6 @@
 			// Create a new plan to populate
 			$plan = new ExecutionPlan();
 
-			// Record the complete, unsplit WHERE condition so PlanExecutor can
-			// re-apply it to the joined result once every stage has run — see
-			// ExecutionPlan::$originalConditions.
-			$plan->setOriginalConditions($query->getConditions());
-
 			// Shortcut: no ranges means the projection contains only constant expressions
 			// (literals, parameters, arithmetic). There is no data source to query, so
 			// emit a single ConstantStage and return immediately. PlanExecutor will evaluate
@@ -84,7 +84,10 @@
 				$plan->addStage(new ConstantStage(uniqid('const_'), $query->getValues(), $staticParams));
 				return $plan;
 			}
-			
+
+			// Chunks the database stage enforces are left to SQL, so SQL semantics decide them.
+			$plan->setResidualConditions($this->determineResidualConditions($query));
+
 			// Detect which temporary ranges need materialization as real temp tables.
 			// We must process these BEFORE creating the main database stage so that
 			// dependency edges can be registered correctly.
@@ -253,6 +256,21 @@
 			}
 		}
 		
+		/**
+		 * Returns the WHERE chunks no database stage enforces; without a database stage that is the whole condition.
+		 * @param AstRetrieve $query
+		 * @return AstInterface|null
+		 */
+		private function determineResidualConditions(AstRetrieve $query): ?AstInterface {
+			$dbRanges = $this->stageFactory->findDatabaseSourceRanges($query);
+
+			if (empty($dbRanges)) {
+				return $query->getConditions();
+			}
+
+			return $this->filter->filterDatabaseIncompatibleConditions($query->getConditions(), $dbRanges);
+		}
+
 		// =========================================================================
 		// External-source detection
 		// =========================================================================

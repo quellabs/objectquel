@@ -13,11 +13,12 @@
 	 * Extracts and filters condition subtrees from an AstRetrieve WHERE clause.
 	 *
 	 * All methods operate on condition ASTs and return filtered copies — they never
-	 * modify the original AST. The three public methods cover the three distinct
+	 * modify the original AST. The public methods cover the distinct
 	 * filtering needs during query decomposition:
 	 *
 	 *   - filterDatabaseCompatibleConditions(): strips out anything that references
 	 *     non-database ranges (e.g. JSON), leaving only conditions the database can run.
+	 *   - filterDatabaseIncompatibleConditions(): the exact complement of the above.
 	 *   - isolateFilterConditionsForRange(): extracts scalar filter conditions for a
 	 *     specific range (e.g. x.value > 100), excluding join conditions.
 	 *   - isolateJoinConditionsForRange(): extracts join conditions that connect a
@@ -61,7 +62,40 @@
 		 * @return AstInterface|null The filtered condition AST, or null if nothing can be handled by the DB
 		 */
 		public function filterDatabaseCompatibleConditions(?AstInterface $condition, array $dbRanges): ?AstInterface {
-			return $this->filterTree($condition, function (AstInterface $node) use ($dbRanges): ?AstInterface {
+			return $this->filterTree($condition, $this->databaseCompatibilityPredicate($dbRanges));
+		}
+
+		/**
+		 * Returns the top-level AND chunks that filterDatabaseCompatibleConditions() drops,
+		 * i.e. the part of the condition the database query does not enforce.
+		 * @param AstInterface|null $condition The condition AST to filter
+		 * @param array<int, AstRange> $dbRanges Ranges that can be handled by the database
+		 * @return AstInterface|null The AND of every chunk left out of the database query, or null if none
+		 */
+		public function filterDatabaseIncompatibleConditions(?AstInterface $condition, array $dbRanges): ?AstInterface {
+			if ($condition === null) {
+				return null;
+			}
+
+			$predicate = $this->databaseCompatibilityPredicate($dbRanges);
+			$remaining = [];
+
+			foreach ($this->splitTopLevelAndChunks($condition) as $chunk) {
+				if (!$this->chunkIsFullyAccepted($chunk, $predicate)) {
+					$remaining[] = $chunk->deepClone();
+				}
+			}
+
+			return AstUtilities::combinePredicatesWithAnd($remaining);
+		}
+
+		/**
+		 * Builds the leaf predicate that accepts nodes the database can evaluate.
+		 * @param array<int, AstRange> $dbRanges Ranges that can be handled by the database
+		 * @return callable(AstInterface): ?AstInterface
+		 */
+		private function databaseCompatibilityPredicate(array $dbRanges): callable {
+			return function (AstInterface $node) use ($dbRanges): ?AstInterface {
 				// NodeSearch: keep only if every identifier references a DB range.
 				if ($node instanceof NodeSearch) {
 					foreach ($node->getIdentifiers() as $identifier) {
@@ -90,7 +124,7 @@
 				
 				// Pure literals with no range references can be pushed to the DB.
 				return $this->analyzer->isConstantExpression($node) ? clone $node : null;
-			});
+			};
 		}
 		
 		/**

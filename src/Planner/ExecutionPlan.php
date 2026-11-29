@@ -43,34 +43,26 @@
 		private array $dependencies = [];
 
 		/**
-		 * The original query's complete, unsplit WHERE condition — stored so
-		 * PlanExecutor can re-apply it to the joined result of every stage.
-		 * Per-stage conditions (ConditionFilter) are only a safe
-		 * over-approximation when ranges are split across stages (e.g. a
-		 * database range and a JSON-source range combined with OR): each stage
-		 * may fetch more rows than strictly necessary, and this final,
-		 * unmodified condition is what narrows the combined result back down
-		 * to exactly the correct rows.
+		 * WHERE chunks the database stage does not enforce; PlanExecutor applies them in memory to the final result.
 		 * @var AstInterface|null
 		 */
-		private ?AstInterface $originalConditions = null;
+		private ?AstInterface $residualConditions = null;
 
 		/**
-		 * Stores the original, unsplit WHERE condition for this plan's query.
+		 * Stores the WHERE chunks that must be applied in memory after all stages ran.
 		 * @param AstInterface|null $conditions
 		 * @return void
 		 */
-		public function setOriginalConditions(?AstInterface $conditions): void {
-			$this->originalConditions = $conditions;
+		public function setResidualConditions(?AstInterface $conditions): void {
+			$this->residualConditions = $conditions;
 		}
 
 		/**
-		 * Returns the original, unsplit WHERE condition for this plan's query,
-		 * or null if the query had none.
+		 * Returns the WHERE chunks to apply in memory, or null if the stages enforce the whole condition.
 		 * @return AstInterface|null
 		 */
-		public function getOriginalConditions(): ?AstInterface {
-			return $this->originalConditions;
+		public function getResidualConditions(): ?AstInterface {
+			return $this->residualConditions;
 		}
 
 		/**
