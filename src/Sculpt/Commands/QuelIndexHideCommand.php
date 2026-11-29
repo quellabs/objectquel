@@ -2,14 +2,6 @@
 	
 	namespace Quellabs\ObjectQuel\Sculpt\Commands;
 	
-	use Quellabs\ObjectQuel\EntityStore;
-	use Quellabs\ObjectQuel\Exception\EntityResolutionException;
-	use Quellabs\ObjectQuel\Exception\QuelException;
-	use Quellabs\ObjectQuel\Sculpt\ServiceProvider;
-	use Quellabs\Sculpt\ConfigurationManager;
-	use Quellabs\Sculpt\Console\ConsoleInput;
-	use Quellabs\Sculpt\Console\ConsoleOutput;
-	
 	/**
 	 * QuelIndexHideCommand - Hides a database index from the query optimizer
 	 *
@@ -20,21 +12,7 @@
 	 *
 	 * Supported dialects: MySQL 8.0+, MariaDB.
 	 */
-	class QuelIndexHideCommand extends MakeCommandBase {
-		
-		/**
-		 * Constructor
-		 * @param ConsoleInput $input Console input handler
-		 * @param ConsoleOutput $output Console output handler
-		 * @param ServiceProvider $provider Service provider exposing configuration and the DB adapter
-		 */
-		public function __construct(ConsoleInput $input, ConsoleOutput $output, ServiceProvider $provider) {
-			parent::__construct($input, $output, $provider);
-			
-			// Pull configuration out of the provider so execute() can instantiate EntityStore
-			$this->configuration = $provider->getConfiguration();
-		}
-		
+	class QuelIndexHideCommand extends AbstractIndexVisibilityCommand {
 		
 		/**
 		 * Returns the Sculpt command signature used to invoke this command.
@@ -81,69 +59,20 @@ NOTES:
     - PostgreSQL does not support invisible indexes
 HELP;
 		}
-
+		
 		/**
-		 * Execute the hide-index command.
-		 *
-		 * Workflow:
-		 *   1. Resolve entity name and index name (from args or interactive prompt).
-		 *   2. Verify the entity exists in the store and resolve it to a table name.
-		 *   3. Run the equivalent `hide Name on Table` ObjectQuel statement — a
-		 *      nonexistent index or table surfaces as a QuelException from the
-		 *      DDL itself, no separate pre-check needed.
-		 *
-		 * @param ConfigurationManager $config Provides access to CLI arguments
-		 * @return int 0 on success, 1 on any error
-		 * @throws EntityResolutionException
+		 * Returns the ObjectQuel statement keyword.
+		 * @return string
 		 */
-		public function execute(ConfigurationManager $config): int {
-			// Ask for entity name
-			$entityName = $config->getPositional(0);
-			
-			if ($entityName === null) {
-				$entityName = $this->collectIdentifier("Entity name");
-			} elseif (!$this->isValidPhpIdentifier($entityName)) {
-				$this->output->error("Invalid entity name '{$entityName}'.");
-				return 1;
-			}
-			
-			// Resolve the actual registered entity class name — no suffix assumed
-			$fullEntityName = $this->resolveEntityClassName($entityName);
-			
-			if ($fullEntityName === null) {
-				$this->output->writeLn("Entity '{$entityName}' does not exist.");
-				$this->output->writeLn("Available entities can be listed with: php sculpt list:entities");
-				return 1;
-			}
-			
-			// Ask for index name
-			$indexName = $config->getPositional(1);
-			
-			if ($indexName === null) {
-				$indexName = $this->collectIdentifier("Index name");
-			} elseif (!$this->isValidPhpIdentifier($indexName)) {
-				$this->output->error("Invalid index name '{$indexName}'.");
-				return 1;
-			}
-			
-			// Translate the entity class name to its underlying database table
-			/** @var ServiceProvider $provider */
-			$provider = $this->provider;
-			$metadata = $this->getEntityStore()->getMetadata($fullEntityName);
-
-			// Run the actual ObjectQuel statement — same executeQuery() entry
-			// point any other caller uses, not a hand-built ALTER TABLE string.
-			// A nonexistent index/table or an unsupported dialect surfaces here
-			// as a QuelException; no separate existence/support pre-check.
-			try {
-				$provider->getEntityManager()->executeQuery("hide {$indexName} on {$metadata->tableName}");
-			} catch (QuelException $e) {
-				$this->output->error($e->getMessage());
-				return 1;
-			}
-
-			// Success!
-			$this->output->success("Index '{$indexName}' on table '{$metadata->tableName}' is now hidden from the optimizer.");
-			return 0;
+		protected function getStatementKeyword(): string {
+			return "hide";
+		}
+		
+		/**
+		 * Returns the resulting state for the success message.
+		 * @return string
+		 */
+		protected function getResultDescription(): string {
+			return "hidden from the optimizer";
 		}
 	}
