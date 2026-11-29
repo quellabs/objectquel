@@ -190,7 +190,13 @@
 					}
 				}
 			}
-			
+
+			// A stage that projects nothing (e.g. a database range only joined with a JSON source) still needs
+			// one row per match, so it selects a constant.
+			if (empty($result)) {
+				return "1";
+			}
+
 			// array_unique is intentional: buildEntityColumns() can expand a whole entity
 			// into a comma-joined column list that may overlap with individually-referenced
 			// columns elsewhere in the query. isDuplicateField only guards against adding

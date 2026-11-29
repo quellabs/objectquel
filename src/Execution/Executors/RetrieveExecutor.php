@@ -73,10 +73,13 @@
 				throw new QuelException($this->connection->getLastErrorMessage());
 			}
 			
+			// Without projections the SQL selects only a placeholder; each row still counts, but carries no values
+			$hasProjections = !empty($stage->getQuery()->getValues());
+
 			// Retrieve all data
 			$result = [];
 			while ($row = $rs->fetch(StatementInterface::FETCH_TYPE_ASSOC)) {
-				$result[] = $row;
+				$result[] = $hasProjections ? $row : [];
 			}
 			
 			/** @var list<array<string, mixed>> $result */
