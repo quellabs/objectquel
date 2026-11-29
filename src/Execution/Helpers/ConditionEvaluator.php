@@ -15,6 +15,7 @@
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIsNumeric;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAggregate;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstNot;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstNull;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAvg;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAvgU;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstCount;
@@ -76,6 +77,9 @@
 				case AstString::class:  // String literal (e.g., "hello")
 				case AstBool::class:    // Boolean literal (true/false)
 					return $ast->getValue();
+
+				case AstNull::class:    // NULL literal
+					return null;
 				
 				// Handle arithmetic +/- nodes
 				case AstTerm::class:

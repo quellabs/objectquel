@@ -3,7 +3,9 @@
 	namespace Quellabs\ObjectQuel\Planner\Helpers;
 	
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstBinaryOperator;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstBool;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstExpression;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstNull;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRange;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\NodeConditionWrapper;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\NodeSearch;
@@ -19,6 +21,7 @@
 	 *   - filterDatabaseCompatibleConditions(): strips out anything that references
 	 *     non-database ranges (e.g. JSON), leaving only conditions the database can run.
 	 *   - filterDatabaseIncompatibleConditions(): the exact complement of the above.
+	 *   - collectConstantLeaves(): the constant leaves of a condition, for SQL to decide.
 	 *   - isolateFilterConditionsForRange(): extracts scalar filter conditions for a
 	 *     specific range (e.g. x.value > 100), excluding join conditions.
 	 *   - isolateJoinConditionsForRange(): extracts join conditions that connect a
@@ -86,6 +89,35 @@
 			}
 
 			return AstUtilities::combinePredicatesWithAnd($remaining);
+		}
+
+		/**
+		 * Returns the leaves of a condition, reached through AND, OR and NOT, that reference no range and aren't literals.
+		 * These are the constant parts of a condition that SQL should decide even when the condition itself runs in memory.
+		 * @param AstInterface|null $condition
+		 * @return list<AstInterface> The leaf nodes themselves, not copies
+		 */
+		public function collectConstantLeaves(?AstInterface $condition): array {
+			if ($condition === null) {
+				return [];
+			}
+
+			if ($condition instanceof AstBinaryOperator) {
+				return array_merge(
+					$this->collectConstantLeaves($condition->getLeft()),
+					$this->collectConstantLeaves($condition->getRight())
+				);
+			}
+
+			if ($condition instanceof NodeConditionWrapper) {
+				return $this->collectConstantLeaves($condition->getExpression());
+			}
+
+			if ($condition instanceof AstBool || $condition instanceof AstNull || !$this->analyzer->isConstantExpression($condition)) {
+				return [];
+			}
+
+			return [$condition];
 		}
 
 		/**

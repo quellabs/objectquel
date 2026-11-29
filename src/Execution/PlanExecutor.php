@@ -10,8 +10,13 @@
 	use Quellabs\ObjectQuel\Execution\Executors\RetrieveExecutor;
 	use Quellabs\ObjectQuel\Execution\Executors\JsonRetrieveExecutor;
 	use Quellabs\ObjectQuel\Execution\Helpers\ConditionEvaluator;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlias;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstBool;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstNull;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeJsonSource;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRetrieve;
 	use Quellabs\ObjectQuel\ObjectQuel\AstInterface;
+	use Quellabs\ObjectQuel\Planner\Helpers\AstNodeReplacer;
 	use Quellabs\ObjectQuel\Exception\QuelException;
 	use Quellabs\ObjectQuel\Execution\Joins\JoinStrategyInterface;
 	use Quellabs\ObjectQuel\Execution\Joins\CrossJoinStrategy;
@@ -282,9 +287,11 @@
 		private function applyResidualConditions(ExecutionPlan $plan, array $combinedResult, array $staticParams): array {
 			$conditions = $plan->getResidualConditions();
 
-			if ($conditions === null) {
+			if ($conditions === null || empty($combinedResult)) {
 				return $combinedResult;
 			}
+
+			$this->decideResidualConstantsInDatabase($plan, $staticParams);
 
 			try {
 				return array_values(array_filter(
@@ -294,5 +301,42 @@
 			} catch (\Exception $e) {
 				throw new QuelException("Failed to re-apply the combined WHERE condition: {$e->getMessage()}", 'condition_evaluation_error', 0, $e);
 			}
+		}
+
+		/**
+		 * Evaluates the residual conditions' constant leaves in one SQL query and replaces each with its boolean or NULL result.
+		 * @param ExecutionPlan $plan
+		 * @param array<string, mixed> $staticParams
+		 * @return void
+		 * @throws QuelException|EntityResolutionException
+		 */
+		private function decideResidualConstantsInDatabase(ExecutionPlan $plan, array $staticParams): void {
+			$constants = $plan->getResidualConstants();
+
+			if (empty($constants)) {
+				return;
+			}
+
+			$query = new AstRetrieve([], [], false);
+
+			foreach ($constants as $index => $constant) {
+				$query->addValue(new AstAlias("constant_{$index}", $constant->deepClone()));
+			}
+
+			$stage = new ExecutionStage(uniqid('residual_constants_'), $query, null, $staticParams);
+			$row = $this->executeStage($stage)[0];
+
+			foreach ($constants as $index => $constant) {
+				$value = $row["constant_{$index}"];
+				$literal = $value === null ? new AstNull() : new AstBool((bool)$value);
+
+				// A residual chunk always references a non-database range, so a constant leaf is never its root
+				$parent = $constant->getParent();
+				assert($parent !== null);
+
+				AstNodeReplacer::replaceChild($parent, $constant, $literal);
+			}
+
+			$plan->setResidualConstants([]);
 		}
 	}

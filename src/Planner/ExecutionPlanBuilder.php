@@ -88,6 +88,11 @@
 				$plan->addStage(new ConstantStage(uniqid('const_'), $query->getValues(), $staticParams));
 				return $plan;
 			}
+
+			// With a database stage available, SQL also decides the constants inside the residual WHERE
+			if (!empty($this->stageFactory->findDatabaseSourceRanges($query))) {
+				$plan->setResidualConstants($this->filter->collectConstantLeaves($plan->getResidualConditions()));
+			}
 			
 			// Detect which temporary ranges need materialization as real temp tables.
 			// We must process these BEFORE creating the main database stage so that
