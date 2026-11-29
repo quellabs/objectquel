@@ -93,10 +93,7 @@
 		 */
 		private SqlIdentifierQuoter $identifierQuoter;
 
-		/**
-		 * Reads JSON sources when a JSON field has no values in the subquery result.
-		 * @var JsonSourceLoader
-		 */
+		/** @var JsonSourceLoader Reads JSON sources when a JSON field has no values in the subquery result */
 		private JsonSourceLoader $jsonSourceLoader;
 
 		/**
