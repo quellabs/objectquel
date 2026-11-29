@@ -12,6 +12,7 @@
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeDatabase;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeJsonSource;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRetrieve;
+	use Quellabs\ObjectQuel\ObjectQuel\AstInterface;
 	use Quellabs\ObjectQuel\Exception\QuelException;
 	use Quellabs\ObjectQuel\Planner\QueryPlan\PlanLogInterface;
 	use Quellabs\ObjectQuel\Planner\QueryPlan\NullPlanLog;
@@ -35,6 +36,9 @@
 		/** @var ConditionAnalyzer */
 		private ConditionAnalyzer $analyzer;
 		
+		/** @var ConditionFilter */
+		private ConditionFilter $filter;
+
 		/** @var StageFactory */
 		private StageFactory $stageFactory;
 		
@@ -43,7 +47,8 @@
 		 */
 		public function __construct() {
 			$this->analyzer = new ConditionAnalyzer();
-			$this->stageFactory = new StageFactory($this->analyzer, new ConditionFilter($this->analyzer));
+			$this->filter = new ConditionFilter($this->analyzer);
+			$this->stageFactory = new StageFactory($this->analyzer, $this->filter);
 		}
 		
 		/**
@@ -71,18 +76,22 @@
 			// Create a new plan to populate
 			$plan = new ExecutionPlan();
 
-			// Record the complete, unsplit WHERE condition so PlanExecutor can
-			// re-apply it to the joined result once every stage has run — see
-			// ExecutionPlan::$originalConditions.
-			$plan->setOriginalConditions($query->getConditions());
+			// Leave the WHERE chunks the database stage enforces to SQL; without a database stage the whole WHERE remains
+			$plan->setResidualConditions($this->determineResidualConditions($query));
 
 			// Shortcut: no ranges means the projection contains only constant expressions
 			// (literals, parameters, arithmetic). There is no data source to query, so
 			// emit a single ConstantStage and return immediately. PlanExecutor will evaluate
-			// the projections directly via ConditionEvaluator and return one synthetic row.
+			// the projections directly via ConditionEvaluator and return one synthetic row,
+			// which the residual WHERE then keeps or drops.
 			if (empty($query->getRanges())) {
 				$plan->addStage(new ConstantStage(uniqid('const_'), $query->getValues(), $staticParams));
 				return $plan;
+			}
+
+			// With a database stage available, SQL also decides the constants inside the residual WHERE
+			if (!empty($this->stageFactory->findDatabaseSourceRanges($query))) {
+				$plan->setResidualConstants($this->filter->collectConstantLeaves($plan->getResidualConditions()));
 			}
 			
 			// Detect which temporary ranges need materialization as real temp tables.
@@ -253,6 +262,21 @@
 			}
 		}
 		
+		/**
+		 * Returns the WHERE chunks no database stage enforces; without a database stage that is the whole condition.
+		 * @param AstRetrieve $query
+		 * @return AstInterface|null
+		 */
+		private function determineResidualConditions(AstRetrieve $query): ?AstInterface {
+			$dbRanges = $this->stageFactory->findDatabaseSourceRanges($query);
+
+			if (empty($dbRanges)) {
+				return $query->getConditions();
+			}
+
+			return $this->filter->filterDatabaseIncompatibleConditions($query->getConditions(), $dbRanges);
+		}
+
 		// =========================================================================
 		// External-source detection
 		// =========================================================================

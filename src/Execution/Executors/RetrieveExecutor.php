@@ -65,24 +65,46 @@
 			// Store SQL
 			$this->lastExecutedSql[] = $sql;
 
-			// Execute the SQL query
-			$rs = $this->connection->execute($sql, $initialParams);
+			// Execute the SQL query, binding only the parameters this stage's SQL uses
+			$rs = $this->connection->execute($sql, $this->parametersReferencedBy($sql, $initialParams));
 			
 			// If the query is incorrect, throw an exception
 			if ($rs === null) {
 				throw new QuelException($this->connection->getLastErrorMessage());
 			}
 			
+			// Without projections the SQL selects only a placeholder; each row still counts, but carries no values
+			$hasProjections = !empty($stage->getQuery()->getValues());
+
 			// Retrieve all data
 			$result = [];
 			while ($row = $rs->fetch(StatementInterface::FETCH_TYPE_ASSOC)) {
-				$result[] = $row;
+				$result[] = $hasProjections ? $row : [];
 			}
 			
 			/** @var list<array<string, mixed>> $result */
 			return $result;
 		}
 		
+		/**
+		 * Keeps the named parameters whose placeholder occurs in the SQL; a plan's other stages may use the rest.
+		 * PDO rejects bound values the statement doesn't contain. String literals are skipped so their text never counts.
+		 * @param string $sql
+		 * @param array<string, mixed> $parameters
+		 * @return array<string, mixed>
+		 */
+		private function parametersReferencedBy(string $sql, array $parameters): array {
+			preg_match_all("/'[^']*'|\"[^\"]*\"|:([a-zA-Z_][a-zA-Z0-9_]*)/", $sql, $matches);
+
+			$placeholders = array_flip(array_filter($matches[1]));
+
+			return array_filter(
+				$parameters,
+				fn(int|string $name): bool => is_int($name) || isset($placeholders[$name]),
+				ARRAY_FILTER_USE_KEY
+			);
+		}
+
 		/**
 		 * Return the last executed SQL
 		 * @return list<string>

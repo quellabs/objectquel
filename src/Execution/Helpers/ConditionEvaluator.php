@@ -15,6 +15,7 @@
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIsNumeric;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAggregate;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstNot;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstNull;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAvg;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAvgU;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstCount;
@@ -76,6 +77,9 @@
 				case AstString::class:  // String literal (e.g., "hello")
 				case AstBool::class:    // Boolean literal (true/false)
 					return $ast->getValue();
+
+				case AstNull::class:    // NULL literal
+					return null;
 				
 				// Handle arithmetic +/- nodes
 				case AstTerm::class:
@@ -127,9 +131,9 @@
 						default   => $castValue,
 					};
 				
-				// Handle NOT — negate the boolean result of the inner expression
+				// Handle NOT — negate the inner result; NULL (unknown) stays unknown, as in SQL
 				case AstNot::class:
-					return !self::evaluate($ast->getExpression(), $contents, $row, $initialParams);
+					return self::logicalNot(self::evaluate($ast->getExpression(), $contents, $row, $initialParams));
 				
 				// Handle parameter node - fetch value from parameters array
 				// (Parameters are external values passed into the evaluation)
@@ -158,10 +162,10 @@
 					$left = self::evaluate($ast->getLeft(), $contents, $row, $initialParams);
 					$right = self::evaluate($ast->getRight(), $contents, $row, $initialParams);
 					
-					// Apply the appropriate logical operator
+					// Apply the logical operator with SQL's three-valued logic, treating NULL as unknown
 					return match ($ast->getOperator()) {
-						'AND' => $left && $right,    // Logical AND - both sides must be true
-						'OR' => $left || $right,     // Logical OR - at least one side must be true
+						'AND' => self::logicalAnd($left, $right),
+						'OR' => self::logicalOr($left, $right),
 						default => throw new QuelException("Unknown operator {$ast->getOperator()}"),
 					};
 				
@@ -360,7 +364,56 @@
 					throw new QuelException("Unhandled AST node " . get_class($ast));
 			}
 		}
-		
+
+		/**
+		 * Negates a condition result under three-valued logic: NULL (unknown) stays NULL.
+		 * @param mixed $value
+		 * @return bool|null
+		 */
+		private static function logicalNot(mixed $value): ?bool {
+			if ($value === null) {
+				return null;
+			}
+
+			return !$value;
+		}
+
+		/**
+		 * Combines condition results with AND under three-valued logic: false wins, then NULL (unknown), then true.
+		 * @param mixed $left
+		 * @param mixed $right
+		 * @return bool|null
+		 */
+		private static function logicalAnd(mixed $left, mixed $right): ?bool {
+			if (($left !== null && !$left) || ($right !== null && !$right)) {
+				return false;
+			}
+
+			if ($left === null || $right === null) {
+				return null;
+			}
+
+			return true;
+		}
+
+		/**
+		 * Combines condition results with OR under three-valued logic: true wins, then NULL (unknown), then false.
+		 * @param mixed $left
+		 * @param mixed $right
+		 * @return bool|null
+		 */
+		private static function logicalOr(mixed $left, mixed $right): ?bool {
+			if (($left !== null && $left) || ($right !== null && $right)) {
+				return true;
+			}
+
+			if ($left === null || $right === null) {
+				return null;
+			}
+
+			return false;
+		}
+
 		/**
 		 * Evaluates equality: wildcard or exact match for a string literal, regexp match for a regexp, otherwise loose equality.
 		 * @param mixed $left The evaluated left-hand side value

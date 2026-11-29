@@ -627,7 +627,12 @@
 		public function execute(string $query, array $parameters = []): ?StatementInterface {
 			try {
 				$this->deduplicateParameters($query, $parameters);
-				return $this->connection->execute($query, $parameters, $this->booleanParameterTypes($parameters));
+				
+				if ($this->getDatabaseType() === 'sqlite') {
+					$query = $this->castFloatPlaceholdersToReal($query, $parameters);
+				}
+				
+				return $this->connection->execute($query, $parameters, $this->parameterTypes($parameters));
 			} catch (\Exception $exception) {
 				$previous = $exception->getPrevious();
 				$this->last_error = $this->getDatabaseType() === 'pgsql' && $previous instanceof \PDOException
@@ -742,12 +747,57 @@
 		// ==================== Helpers ====================
 		
 		/**
-		 * Cake binds untyped values as strings, turning false into '', which strict-mode MySQL rejects for a boolean column.
+		 * Cake binds untyped values as strings: false becomes '' (rejected by strict-mode MySQL) and SQLite never equates text '1' with integer 1.
 		 * @param array<int|string, mixed> $parameters
-		 * @return array<int|string, string> Cake type 'boolean' for each bool parameter
+		 * @return array<int|string, string> Cake type 'boolean' for each bool parameter and 'integer' for each int parameter
 		 */
-		private function booleanParameterTypes(array $parameters): array {
-			return array_map(fn() => 'boolean', array_filter($parameters, 'is_bool'));
+		private function parameterTypes(array $parameters): array {
+			$types = [];
+			
+			foreach ($parameters as $key => $value) {
+				if (is_bool($value)) {
+					$types[$key] = 'boolean';
+				} elseif (is_int($value)) {
+					$types[$key] = 'integer';
+				}
+			}
+			
+			return $types;
+		}
+		
+		/**
+		 * Wraps each placeholder bound to a float in CAST(... AS REAL); PDO binds floats as text, which SQLite never equates with a number.
+		 * @param string $sql The SQL query
+		 * @param array<int|string, mixed> $parameters Named or positional parameter bindings
+		 * @return string The query with float placeholders cast
+		 */
+		private function castFloatPlaceholdersToReal(string $sql, array $parameters): string {
+			if (empty(array_filter($parameters, 'is_float'))) {
+				return $sql;
+			}
+			
+			$position = 0;
+			
+			// String literals are matched first so placeholder-like text inside them is left alone
+			return preg_replace_callback(
+				"/'[^']*'|\"[^\"]*\"|\?|:([a-zA-Z_][a-zA-Z0-9_]*)/",
+				function (array $match) use (&$position, $parameters): string {
+					if (isset($match[1])) {
+						$key = $match[1];
+					} elseif ($match[0] === '?') {
+						$key = $position++;
+					} else {
+						return $match[0];
+					}
+					
+					if (!array_key_exists($key, $parameters) || !is_float($parameters[$key])) {
+						return $match[0];
+					}
+					
+					return "CAST({$match[0]} AS REAL)";
+				},
+				$sql
+			) ?? $sql;
 		}
 		
 		/**

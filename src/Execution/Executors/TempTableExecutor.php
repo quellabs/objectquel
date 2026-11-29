@@ -8,9 +8,12 @@
 	use Quellabs\ObjectQuel\ObjectQuel\Helpers\SqlDialect\SqlIdentifierQuoter;
 	use Quellabs\ObjectQuel\EntityStore;
 	use Quellabs\ObjectQuel\Execution\ExecutionContext;
+	use Quellabs\ObjectQuel\Execution\Helpers\ConditionEvaluator;
+	use Quellabs\ObjectQuel\Execution\Helpers\JsonSourceLoader;
 	use Quellabs\ObjectQuel\Planner\ExecutionStageInterface;
 	use Quellabs\ObjectQuel\Planner\TempTableStage;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIdentifier;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeJsonSource;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRetrieve;
 	use Quellabs\ObjectQuel\ObjectQuel\AstInterface;
 	use Quellabs\ObjectQuel\Exception\EntityResolutionException;
@@ -46,8 +49,11 @@
 	 * Column type inference:
 	 *   Each column's SQL type is resolved from the source entity's declared @Column
 	 *   type via EntityStore metadata, when the projected value is a plain entity
-	 *   property reference. Columns that don't trace back to a single entity property
-	 *   (function calls, computed expressions, literals) fall back to VARCHAR(255).
+	 *   property reference. A JSON-source field has no declared type, so it is typed
+	 *   from its non-null result values, or from its values in the whole source when
+	 *   the result has none. Everything else (function calls, computed expressions,
+	 *   literals), and a JSON field with no values anywhere or mixed kinds, falls back
+	 *   to VARCHAR(255).
 	 *
 	 * Batch size:
 	 *   Rows are inserted in batches of INSERT_BATCH_SIZE to avoid hitting
@@ -87,6 +93,9 @@
 		 */
 		private SqlIdentifierQuoter $identifierQuoter;
 
+		/** @var JsonSourceLoader Reads JSON sources when a JSON field has no values in the subquery result */
+		private JsonSourceLoader $jsonSourceLoader;
+
 		/**
 		 * Names of temporary tables created during this execution, registered for cleanup.
 		 * These are physical names (see DDLTypeMapper::getTempTableName()),
@@ -106,6 +115,7 @@
 			$this->entityStore = $entityStore;
 			$this->ddlTypeMapper = new DDLTypeMapper($platform);
 			$this->identifierQuoter = new SqlIdentifierQuoter($platform);
+			$this->jsonSourceLoader = new JsonSourceLoader();
 		}
 		
 		/**
@@ -151,10 +161,9 @@
 				$columns = array_map(fn($key) => (string)$key, array_keys($rows[0]));
 			}
 			
-			// Resolve each column's SQL type from the source entity's declared
-			// @Column metadata, so joins against typed columns don't run through
-			// implicit VARCHAR conversion (see class docblock).
-			$columnTypes = $this->resolveColumnTypes($innerQuery);
+			// Resolve each column's SQL type so joins against typed columns don't run
+			// through implicit VARCHAR conversion (see class docblock).
+			$columnTypes = $this->resolveColumnTypes($innerQuery, $rows);
 
 			// Create the temporary table and populate it
 			$this->createTable($tableName, $columns, $columnTypes);
@@ -209,30 +218,76 @@
 		}
 
 		/**
-		 * Resolves the SQL column type for every projected value, keyed by output
-		 * column name (the AstAlias name), by inspecting the query's projection list.
+		 * Resolves each projection's SQL type from its entity declaration or, for a JSON field, its values; unresolved ones are left out.
 		 * @param AstRetrieve $query
+		 * @param list<array<string, mixed>> $rows
 		 * @return array<string, string> Column name => SQL type
 		 */
-		private function resolveColumnTypes(AstRetrieve $query): array {
+		private function resolveColumnTypes(AstRetrieve $query, array $rows): array {
 			$types = [];
+			$loadedSources = [];
 
 			foreach ($query->getValues() as $value) {
-				$types[$value->getName()] = $this->resolveColumnType($value->getExpression());
+				$expression = $value->getExpression();
+
+				if ($expression instanceof AstIdentifier && $this->isJsonSourceField($expression)) {
+					$type = $this->resolveJsonFieldType($expression, array_column($rows, $value->getName()), $loadedSources);
+				} else {
+					$type = $this->resolveColumnType($expression);
+				}
+
+				if ($type !== null) {
+					$types[$value->getName()] = $type;
+				}
 			}
 
 			return $types;
 		}
 
 		/**
-		 * Resolves the SQL type for a single projected expression. Only a plain
-		 * entity property reference (e.g. `p.price`) can be traced back to a
-		 * declared @Column type; anything else (function calls, computed
-		 * expressions, literals) falls back to VARCHAR(255).
-		 * @param AstInterface $expression
-		 * @return string
+		 * Returns true when the identifier is a field of a JSON-source range, which has no declared type.
+		 * @param AstIdentifier $identifier
+		 * @return bool
 		 */
-		private function resolveColumnType(AstInterface $expression): string {
+		private function isJsonSourceField(AstIdentifier $identifier): bool {
+			return $identifier->getSourceRange() instanceof AstRangeJsonSource;
+		}
+
+		/**
+		 * Types a JSON field by its result values, or by its values in the whole source when the result has none.
+		 * @param AstIdentifier $field
+		 * @param list<mixed> $resultValues The field's values in the subquery result
+		 * @param array<string, list<array<string, mixed>>> $loadedSources Source rows by range name, filled on first use
+		 * @return string|null
+		 * @throws QuelException
+		 */
+		private function resolveJsonFieldType(AstIdentifier $field, array $resultValues, array &$loadedSources): ?string {
+			$nonNullValues = array_filter($resultValues, fn(mixed $value): bool => $value !== null);
+
+			if (!empty($nonNullValues)) {
+				return $this->inferColumnTypeFromValues($nonNullValues);
+			}
+
+			$range = $field->getSourceRange();
+			assert($range instanceof AstRangeJsonSource);
+
+			$loadedSources[$range->getName()] ??= $this->jsonSourceLoader->load($range);
+			$contents = $loadedSources[$range->getName()];
+			$sourceValues = [];
+
+			foreach ($contents as $row) {
+				$sourceValues[] = ConditionEvaluator::evaluate($field, $contents, $row, []);
+			}
+
+			return $this->inferColumnTypeFromValues($sourceValues);
+		}
+
+		/**
+		 * Resolves the declared SQL type of a projected plain entity property reference (e.g. `p.price`).
+		 * @param AstInterface $expression
+		 * @return string|null The SQL type, or null when the expression has no declared column behind it
+		 */
+		private function resolveColumnType(AstInterface $expression): ?string {
 			try {
 				// Function calls, computed expressions, and literals have no
 				// entity property behind them to look up a declared type for.
@@ -261,16 +316,57 @@
 				return $this->ddlTypeMapper->getTempTableColumnType($columnDefinition);
 			} catch (EntityResolutionException | \UnexpectedValueException) {
 				// Any of the above "can't resolve a real declared type" cases
-				// fall back to the same untyped default.
-				return 'VARCHAR(255)';
+				return null;
 			}
+		}
+
+		/**
+		 * Derives a column's SQL type from the PHP types of its non-null values.
+		 * @param array<mixed> $values
+		 * @return string|null The SQL type, or null when there are no values or their kinds don't share a type
+		 */
+		private function inferColumnTypeFromValues(array $values): ?string {
+			$kinds = [];
+
+			foreach ($values as $value) {
+				if ($value !== null) {
+					$kinds[get_debug_type($value)] = true;
+				}
+			}
+
+			$kinds = array_keys($kinds);
+			sort($kinds);
+
+			return match ($kinds) {
+				['int']          => $this->ddlTypeMapper->getTempTableColumnType($this->abstractColumnDefinition('biginteger')),
+				['float'],
+				['float', 'int'] => $this->ddlTypeMapper->getTempTableDoubleType(),
+				['bool']         => $this->ddlTypeMapper->getTempTableColumnType($this->abstractColumnDefinition('boolean')),
+				['string']       => $this->ddlTypeMapper->getTempTableColumnType($this->abstractColumnDefinition('text')),
+				default          => null
+			};
+		}
+
+		/**
+		 * Builds a column definition for an abstract type with no limit, precision or other properties.
+		 * @param string $type Abstract TypeMapper type
+		 * @return array{type: string, limit: null, unsigned: false, precision: null, scale: null, values: null}
+		 */
+		private function abstractColumnDefinition(string $type): array {
+			return [
+				'type'      => $type,
+				'limit'     => null,
+				'unsigned'  => false,
+				'precision' => null,
+				'scale'     => null,
+				'values'    => null
+			];
 		}
 
 		/**
 		 * Creates a temporary table with the given name and columns.
 		 * Each column uses the SQL type resolved by resolveColumnTypes(), falling
-		 * back to VARCHAR(255) for columns that couldn't be resolved — see class
-		 * docblock for rationale.
+		 * back to VARCHAR(255) for columns that couldn't be resolved.
 		 * @param string $tableName
 		 * @param string[] $columns
 		 * @param array<string, string> $columnTypes Column name => SQL type

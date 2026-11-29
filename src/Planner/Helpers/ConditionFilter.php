@@ -3,7 +3,9 @@
 	namespace Quellabs\ObjectQuel\Planner\Helpers;
 	
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstBinaryOperator;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstBool;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstExpression;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstNull;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRange;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\NodeConditionWrapper;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\NodeSearch;
@@ -13,11 +15,13 @@
 	 * Extracts and filters condition subtrees from an AstRetrieve WHERE clause.
 	 *
 	 * All methods operate on condition ASTs and return filtered copies — they never
-	 * modify the original AST. The three public methods cover the three distinct
+	 * modify the original AST. The public methods cover the distinct
 	 * filtering needs during query decomposition:
 	 *
 	 *   - filterDatabaseCompatibleConditions(): strips out anything that references
 	 *     non-database ranges (e.g. JSON), leaving only conditions the database can run.
+	 *   - filterDatabaseIncompatibleConditions(): the exact complement of the above.
+	 *   - collectConstantLeaves(): the constant leaves of a condition, for SQL to decide.
 	 *   - isolateFilterConditionsForRange(): extracts scalar filter conditions for a
 	 *     specific range (e.g. x.value > 100), excluding join conditions.
 	 *   - isolateJoinConditionsForRange(): extracts join conditions that connect a
@@ -61,7 +65,68 @@
 		 * @return AstInterface|null The filtered condition AST, or null if nothing can be handled by the DB
 		 */
 		public function filterDatabaseCompatibleConditions(?AstInterface $condition, array $dbRanges): ?AstInterface {
-			return $this->filterTree($condition, function (AstInterface $node) use ($dbRanges): ?AstInterface {
+			return $this->filterTree($condition, $this->databaseCompatibilityPredicate($dbRanges));
+		}
+
+		/**
+		 * Returns the top-level AND chunks that filterDatabaseCompatibleConditions() leaves out of the database query.
+		 * @param AstInterface|null $condition The condition AST to filter
+		 * @param array<int, AstRange> $dbRanges Ranges that can be handled by the database
+		 * @return AstInterface|null The AND of every chunk left out of the database query, or null if none
+		 */
+		public function filterDatabaseIncompatibleConditions(?AstInterface $condition, array $dbRanges): ?AstInterface {
+			if ($condition === null) {
+				return null;
+			}
+
+			$predicate = $this->databaseCompatibilityPredicate($dbRanges);
+			$remaining = [];
+
+			foreach ($this->splitTopLevelAndChunks($condition) as $chunk) {
+				if (!$this->chunkIsFullyAccepted($chunk, $predicate)) {
+					$remaining[] = $chunk->deepClone();
+				}
+			}
+
+			return AstUtilities::combinePredicatesWithAnd($remaining);
+		}
+
+		/**
+		 * Returns the leaves of a condition, reached through AND, OR and NOT, that reference no range and aren't literals.
+		 * These are the constant parts of a condition that SQL should decide even when the condition itself runs in memory.
+		 * @param AstInterface|null $condition
+		 * @return list<AstInterface> The leaf nodes themselves, not copies
+		 */
+		public function collectConstantLeaves(?AstInterface $condition): array {
+			if ($condition === null) {
+				return [];
+			}
+
+			if ($condition instanceof AstBinaryOperator) {
+				return array_merge(
+					$this->collectConstantLeaves($condition->getLeft()),
+					$this->collectConstantLeaves($condition->getRight())
+				);
+			}
+
+			if ($condition instanceof NodeConditionWrapper) {
+				return $this->collectConstantLeaves($condition->getExpression());
+			}
+
+			if ($condition instanceof AstBool || $condition instanceof AstNull || !$this->analyzer->isConstantExpression($condition)) {
+				return [];
+			}
+
+			return [$condition];
+		}
+
+		/**
+		 * Builds the leaf predicate that accepts nodes the database can evaluate.
+		 * @param array<int, AstRange> $dbRanges Ranges that can be handled by the database
+		 * @return callable(AstInterface): ?AstInterface
+		 */
+		private function databaseCompatibilityPredicate(array $dbRanges): callable {
+			return function (AstInterface $node) use ($dbRanges): ?AstInterface {
 				// NodeSearch: keep only if every identifier references a DB range.
 				if ($node instanceof NodeSearch) {
 					foreach ($node->getIdentifiers() as $identifier) {
@@ -90,7 +155,7 @@
 				
 				// Pure literals with no range references can be pushed to the DB.
 				return $this->analyzer->isConstantExpression($node) ? clone $node : null;
-			});
+			};
 		}
 		
 		/**

@@ -89,7 +89,7 @@
 		/**
 		 * Loads and decodes the target JSON file, validating it holds a flat
 		 * top-level array of row-objects — the same shape
-		 * JsonRetrieveExecutor::loadAndFilterJsonFile() requires for a range with
+		 * JsonSourceLoader::load() requires for a range with
 		 * no JSONPath expression (the only shape an append target may have,
 		 * enforced at parse time in Rules\Append).
 		 * @param string $path
