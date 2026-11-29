@@ -451,7 +451,7 @@
 				return $left == $literal->getValue();
 			}
 
-			// Same translation as the SQL regex form; i mirrors case-insensitive LIKE, s lets * span newlines
+			// Same translation as the SQL regex form; patterns ignore case in memory whatever the column collation, s lets * span newlines
 			$regex = '/\A' . WildcardPattern::toRegexBody($literal) . '\z/usi';
 
 			return preg_match($regex, self::stringify($left)) === 1;

@@ -54,6 +54,8 @@ $results = $entityManager->executeQuery('
 
 ObjectQuel supports regex and wildcard predicates, full-text search, existence checks, and queries that join mapped entities with JSON sources. It can split a query across database and PHP stages when needed. See the [query language guide](https://objectquel.com/docs) for examples and syntax.
 
+Case sensitivity of string comparisons depends on where they run. In the database, it follows the engine and the column's collation. In PHP, which handles JSON sources and conditions that combine database and JSON ranges, wildcard patterns ignore case and exact string comparisons are case-sensitive.
+
 ## Writes, DDL, and EQUEL
 
 Use `append`, `replace`, and `delete` for set-based writes through `executeQuery()`. These bypass the Unit of Work; use `persist()` and `flush()` when you need entity lifecycle behavior. See the [write statements](https://objectquel.com/docs?section=language-append).
