@@ -66,8 +66,7 @@
 		}
 
 		/**
-		 * Returns the top-level AND chunks that filterDatabaseCompatibleConditions() drops,
-		 * i.e. the part of the condition the database query does not enforce.
+		 * Returns the top-level AND chunks that filterDatabaseCompatibleConditions() leaves out of the database query.
 		 * @param AstInterface|null $condition The condition AST to filter
 		 * @param array<int, AstRange> $dbRanges Ranges that can be handled by the database
 		 * @return AstInterface|null The AND of every chunk left out of the database query, or null if none

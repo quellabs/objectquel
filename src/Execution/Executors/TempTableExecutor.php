@@ -221,8 +221,7 @@
 		}
 
 		/**
-		 * Resolves the SQL column type per projection: the declared entity type, or for a JSON-source field the type of its values.
-		 * Columns resolved by neither are left out, so createTable() applies its fallback.
+		 * Resolves each projection's SQL type from its entity declaration or, for a JSON field, its values; unresolved ones are left out.
 		 * @param AstRetrieve $query
 		 * @param list<array<string, mixed>> $rows
 		 * @return array<string, string> Column name => SQL type
@@ -249,7 +248,7 @@
 		}
 
 		/**
-		 * Returns true when the expression is a field of a JSON-source range, which has no declared type.
+		 * Returns true when the identifier is a field of a JSON-source range, which has no declared type.
 		 * @param AstIdentifier $identifier
 		 * @return bool
 		 */
@@ -258,8 +257,7 @@
 		}
 
 		/**
-		 * Types a JSON-source field by its values in the result, or by its values in the whole source when the result has none.
-		 * The source fallback keeps an empty or all-null column comparable with typed columns.
+		 * Types a JSON field by its result values, or by its values in the whole source when the result has none.
 		 * @param AstIdentifier $field
 		 * @param list<mixed> $resultValues The field's values in the subquery result
 		 * @param array<string, list<array<string, mixed>>> $loadedSources Source rows by range name, filled on first use

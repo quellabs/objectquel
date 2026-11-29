@@ -190,9 +190,8 @@
 					}
 				}
 			}
-
-			// A stage that projects nothing (e.g. a database range only joined with a JSON source) still needs
-			// one row per match, so it selects a constant.
+			
+			// A stage that projects nothing still needs one row per match, so it selects a constant
 			if (empty($result)) {
 				return "1";
 			}

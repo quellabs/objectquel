@@ -41,7 +41,7 @@
 
 		/** @var StageFactory */
 		private StageFactory $stageFactory;
-
+		
 		/**
 		 * Constructor
 		 */
@@ -76,8 +76,7 @@
 			// Create a new plan to populate
 			$plan = new ExecutionPlan();
 
-			// Chunks the database stage enforces are left to SQL, so SQL semantics decide them.
-			// Without a database stage (e.g. the constant-only shortcut below) the whole WHERE remains.
+			// Leave the WHERE chunks the database stage enforces to SQL; without a database stage the whole WHERE remains
 			$plan->setResidualConditions($this->determineResidualConditions($query));
 
 			// Shortcut: no ranges means the projection contains only constant expressions
@@ -89,7 +88,7 @@
 				$plan->addStage(new ConstantStage(uniqid('const_'), $query->getValues(), $staticParams));
 				return $plan;
 			}
-
+			
 			// Detect which temporary ranges need materialization as real temp tables.
 			// We must process these BEFORE creating the main database stage so that
 			// dependency edges can be registered correctly.
