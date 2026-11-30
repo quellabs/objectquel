@@ -352,8 +352,8 @@
 		 * Finds every binding trigger on a table, so `alter table` can refuse to change a
 		 * mapped column while one still depends on it.
 		 * @param string $table Physical table being altered
-		 * @return list<string> Names of binding triggers found on it; empty when none exist
-		 * @throws \Quellabs\ObjectQuel\Exception\QuelException When the lookup fails or triggers are unsupported
+		 * @return list<string> Names of binding triggers found on it; empty when none exist, and always on SQLite
+		 * @throws \Quellabs\ObjectQuel\Exception\QuelException When the lookup fails
 		 * @see RoutineDependencyInspector::findBindingTriggersOnTable()
 		 */
 		public function findBindingTriggersOnTable(string $table): array {
