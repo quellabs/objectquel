@@ -8,6 +8,7 @@
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterAddForeignKey;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterAddIndex;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterDropColumn;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterDropForeignKey;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterDropIndex;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterDropPrimaryKey;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterOperation;
@@ -33,14 +34,24 @@
 	 * Bypasses the `retrieve` pipeline entirely — none of it applies to a DDL
 	 * statement with no rows to return.
 	 *
-	 * Regardless of their declared order in the statement, `drop index`
-	 * sub-operations run first, then column and primary-key sub-operations,
-	 * then `add index` sub-operations. An index on a column added in the
-	 * same statement so has something to index by the time it runs (see
-	 * objectquel-index-clause-design.md, decision 3), and an index on a
-	 * column dropped in the same statement is gone before the column is:
-	 * MySQL removes such an index along with its last column, and SQLite
-	 * and SQL Server refuse to drop a column an index still covers.
+	 * Regardless of their declared order, sub-operations run in five phases:
+	 *
+	 * 1. `drop foreign key`, so neither the index a foreign key relies on
+	 *    nor its column is still needed by it later on;
+	 * 2. `drop index` of an index covering a column the statement drops or
+	 *    retypes: MySQL removes such an index along with its last column,
+	 *    and SQLite and SQL Server refuse to drop or retype a column an
+	 *    index still covers;
+	 * 3. column and primary-key sub-operations, in declared order;
+	 * 4. every other `add index` and `drop index`, in declared order, so an
+	 *    index on a column added in phase 3 has something to index (see
+	 *    objectquel-index-clause-design.md, decision 3), and an index can be
+	 *    added before the one it replaces is dropped: MySQL refuses to drop
+	 *    an index a foreign key still needs. On mysql/mariadb an index dropped
+	 *    and added again under the same name is one statement, for the same
+	 *    reason;
+	 * 5. `add foreign key`, so it can reference a column added in phase 3
+	 *    and use an index added in phase 4.
 	 *
 	 * A `primary key (...)`/`drop primary key` sub-operation needs one
 	 * piece of schema information QuelToSQLAlter has no connection to look
@@ -189,28 +200,72 @@
 				$operations = $statement->getOperations();
 			}
 
-			$statements = $this->compiler->convertToSQL(
-				new AstAlterTable($statement->getTableName(), $operations),
-				$primaryKeyState->getColumns(),
-				$primaryKeyState->getConstraintName()
-			);
+			$tableName = $statement->getTableName();
+			$dropForeignKeys = array_values(array_filter($operations, static fn (AstAlterOperation $operation): bool => $operation instanceof AstAlterDropForeignKey));
+			$addForeignKeys = array_values(array_filter($operations, static fn (AstAlterOperation $operation): bool => $operation instanceof AstAlterAddForeignKey));
+			$otherOperations = array_values(array_filter($operations, static fn (AstAlterOperation $operation): bool => !$operation instanceof AstAlterDropForeignKey && !$operation instanceof AstAlterAddForeignKey));
+			$earlyDrops = $this->dropsOfIndexesOnChangedColumns($statement);
 
-			return array_merge($this->compileDropIndexSql($statement), $statements, $this->compileAddIndexSql($statement));
+			return array_merge(
+				$this->compiler->convertToSQL(new AstAlterTable($tableName, $dropForeignKeys)),
+				$this->compileEarlyIndexDropsSql($statement, $earlyDrops),
+				$this->compiler->convertToSQL(new AstAlterTable($tableName, $otherOperations), $primaryKeyState->getColumns(), $primaryKeyState->getConstraintName()),
+				$this->compileIndexOperationsSql($statement, $earlyDrops),
+				$this->compiler->convertToSQL(new AstAlterTable($tableName, $addForeignKeys))
+			);
 		}
 
 		/**
-		 * Compiles the SQL for this statement's `drop index` sub-operations,
-		 * delegating to DestroyIndexExecutor's own compileSql().
+		 * The `drop index` sub-operations whose index covers a column this
+		 * statement drops or retypes: these have to run before the column
+		 * change. Only then is the schema read, to learn each index's columns.
 		 * @param AstAlterTable $statement
+		 * @return list<string> Names of the indexes to drop first
+		 */
+		private function dropsOfIndexesOnChangedColumns(AstAlterTable $statement): array {
+			$changedColumns = [];
+			$droppedIndexes = [];
+
+			foreach ($statement->getOperations() as $operation) {
+				if ($operation instanceof AstAlterDropColumn) {
+					$changedColumns[] = $operation->getColumnName();
+				} elseif ($operation instanceof AstAlterRetypeColumn) {
+					$changedColumns[] = $operation->getColumn()->getName();
+				} elseif ($operation instanceof AstAlterDropIndex) {
+					$droppedIndexes[] = $operation->getIndexName();
+				}
+			}
+
+			if ($changedColumns === [] || $droppedIndexes === []) {
+				return [];
+			}
+
+			$indexes = $this->connection->getIndexes($statement->getTableName());
+			$earlyDrops = [];
+
+			foreach ($droppedIndexes as $indexName) {
+				if (array_intersect($indexes[$indexName]['columns'] ?? [], $changedColumns) !== []) {
+					$earlyDrops[] = $indexName;
+				}
+			}
+
+			return $earlyDrops;
+		}
+
+		/**
+		 * Compiles the `drop index` sub-operations listed in $earlyDrops, in
+		 * declared order, delegating to DestroyIndexExecutor's own compileSql().
+		 * @param AstAlterTable $statement
+		 * @param list<string> $earlyDrops Names of the indexes dropped before the column changes
 		 * @return list<string>
 		 * @throws QuelException If a sub-operation isn't representable on
 		 *         the connected engine
 		 */
-		private function compileDropIndexSql(AstAlterTable $statement): array {
+		private function compileEarlyIndexDropsSql(AstAlterTable $statement, array $earlyDrops): array {
 			$statements = [];
 
 			foreach ($statement->getOperations() as $operation) {
-				if ($operation instanceof AstAlterDropIndex) {
+				if ($operation instanceof AstAlterDropIndex && in_array($operation->getIndexName(), $earlyDrops, true)) {
 					$statements[] = $this->destroyIndexExecutor->compileSql(new AstDestroyIndex($operation->getIndexName(), $statement->getTableName()));
 				}
 			}
@@ -219,25 +274,67 @@
 		}
 
 		/**
-		 * Compiles the SQL for this statement's `add index` sub-operations,
-		 * delegating to CreateIndexExecutor's own compileSql().
+		 * Compiles every other `add index` and `drop index` sub-operation, in
+		 * declared order, delegating to CreateIndexExecutor/
+		 * DestroyIndexExecutor's own compileSql(). On mysql/mariadb an index
+		 * dropped and added again under the same name becomes one statement
+		 * at the drop's place, so a foreign key relying on it always keeps an
+		 * index; MySQL refuses to drop an index a foreign key still needs.
 		 * @param AstAlterTable $statement
+		 * @param list<string> $earlyDrops Names of the indexes already dropped before the column changes
 		 * @return list<string>
 		 * @throws QuelException If a sub-operation isn't representable on
 		 *         the connected engine
 		 */
-		private function compileAddIndexSql(AstAlterTable $statement): array {
+		private function compileIndexOperationsSql(AstAlterTable $statement, array $earlyDrops): array {
+			$tableName = $statement->getTableName();
+			$redefinitions = $this->mysqlIndexRedefinitions($statement, $earlyDrops);
 			$statements = [];
 
 			foreach ($statement->getOperations() as $operation) {
-				if ($operation instanceof AstAlterAddIndex) {
-					$statements[] = $this->createIndexExecutor->compileSql(AstCreateIndex::fromEntry($statement->getTableName(), $operation));
+				if ($operation instanceof AstAlterDropIndex) {
+					$indexName = $operation->getIndexName();
+
+					if (isset($redefinitions[$indexName])) {
+						$statements[] = [$this->createIndexExecutor->compileMysqlRedefinitionSql(AstCreateIndex::fromEntry($tableName, $redefinitions[$indexName]))];
+					} elseif (!in_array($indexName, $earlyDrops, true)) {
+						$statements[] = $this->destroyIndexExecutor->compileSql(new AstDestroyIndex($indexName, $tableName));
+					}
+				} elseif ($operation instanceof AstAlterAddIndex && !isset($redefinitions[$operation->getIndexName()])) {
+					$statements[] = $this->createIndexExecutor->compileSql(AstCreateIndex::fromEntry($tableName, $operation));
 				}
 			}
 
 			return array_merge([], ...$statements);
 		}
-		
+
+		/**
+		 * On mysql/mariadb, the `add index` sub-operations that re-create an
+		 * index this statement drops earlier on, by index name. Elsewhere a
+		 * foreign key needs no index of its own, so there is nothing to combine.
+		 * @param AstAlterTable $statement
+		 * @param list<string> $earlyDrops Names of the indexes dropped before the column changes; never combined
+		 * @return array<string, AstAlterAddIndex>
+		 */
+		private function mysqlIndexRedefinitions(AstAlterTable $statement, array $earlyDrops): array {
+			if (!in_array($this->platform->getDatabaseType(), ['mysql', 'mariadb'], true)) {
+				return [];
+			}
+
+			$dropped = [];
+			$redefinitions = [];
+
+			foreach ($statement->getOperations() as $operation) {
+				if ($operation instanceof AstAlterDropIndex && !in_array($operation->getIndexName(), $earlyDrops, true)) {
+					$dropped[$operation->getIndexName()] = true;
+				} elseif ($operation instanceof AstAlterAddIndex && isset($dropped[$operation->getIndexName()])) {
+					$redefinitions[$operation->getIndexName()] = $operation;
+				}
+			}
+
+			return $redefinitions;
+		}
+
 		/**
 		 * Defaults a column-less `references Table` to the target's primary
 		 * key. Only called where the platform supports named foreign keys —

@@ -664,6 +664,11 @@ PHP;
 				);
 			}
 
+			// (string)false is '', which no database accepts as a boolean column's value
+			if (is_bool($default)) {
+				$default = $default ? '1' : '0';
+			}
+
 			$escaped = QuelLiteralEscaper::escape((string)$default);
 			return "{$op} backfill '{$escaped}'";
 		}
