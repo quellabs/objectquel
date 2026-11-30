@@ -497,8 +497,9 @@ PHP;
 		 * index sub-operations for one table, in one direction. `add` ops
 		 * precede `primary key (...)` so a newly-added key column exists
 		 * first; index ops are appended last, but position doesn't affect
-		 * execution order — AlterTableExecutor always runs column/PK ops
-		 * before index ops regardless of declared order.
+		 * execution order — AlterTableExecutor always runs `drop index` ops
+		 * first, then column/PK ops, then `add index` ops, regardless of
+		 * declared order.
 		 * @param string $tableName
 		 * @param array{added: array<string, ColumnDefinition>, modified: array<string, ColumnModification>, deleted: array<string, ColumnDefinition>, indexes?: IndexChanges, primaryKey?: PrimaryKeyChangeSet} $changes
 		 * @param 'up'|'down' $direction
