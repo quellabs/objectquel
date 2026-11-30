@@ -76,6 +76,33 @@
 		}
 
 		/**
+		 * mysql/mariadb: replaces an existing index by this one of the same name
+		 * in one statement, `ALTER TABLE <table> DROP INDEX <name>, ADD
+		 * [UNIQUE|FULLTEXT] INDEX <name> (<cols>)`. MySQL applies both at once,
+		 * so a foreign key relying on the index is never left without one.
+		 * @param AstCreateIndex $statement
+		 * @return string
+		 */
+		public function convertMysqlRedefinitionToSQL(AstCreateIndex $statement): string {
+			$keyword = match (true) {
+				$statement->getType() === 'fulltext' => 'FULLTEXT INDEX',
+				$statement->isUnique() => 'UNIQUE INDEX',
+				default => 'INDEX',
+			};
+
+			$indexName = $this->identifierQuoter->quoteIdentifier($statement->getIndexName());
+
+			return sprintf(
+				'ALTER TABLE %s DROP INDEX %s, ADD %s %s (%s)',
+				$this->identifierQuoter->quoteIdentifier($statement->getTableName()),
+				$indexName,
+				$keyword,
+				$indexName,
+				$this->identifierQuoter->quoteIdentifierList($statement->getColumns())
+			);
+		}
+
+		/**
 		 * The plain/unique case: `CREATE [UNIQUE] INDEX <name> ON <table> (<cols>)`.
 		 * @param AstCreateIndex $statement
 		 * @return string

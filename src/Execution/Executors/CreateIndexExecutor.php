@@ -98,6 +98,17 @@
 		}
 
 		/**
+		 * Compiles, for mysql/mariadb, the one statement that replaces an
+		 * existing index by this one of the same name (see
+		 * QuelToSQLCreateIndex::convertMysqlRedefinitionToSQL()).
+		 * @param AstCreateIndex $statement
+		 * @return string
+		 */
+		public function compileMysqlRedefinitionSql(AstCreateIndex $statement): string {
+			return $this->compiler->convertMysqlRedefinitionToSQL($statement);
+		}
+
+		/**
 		 * Resolves the schema information a fulltext index needs on sqlsrv
 		 * (an existing unique/primary index name) and sqlite (the base
 		 * table's primary key column). Both null for every other case
