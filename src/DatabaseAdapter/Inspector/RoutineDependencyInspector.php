@@ -20,6 +20,9 @@
 	 */
 	class RoutineDependencyInspector {
 
+		/** @var list<string> Dialects with stored routines, and so the only ones a binding can exist on. */
+		private const array BINDING_DIALECTS = ['pgsql', 'sqlsrv', 'mysql', 'mariadb'];
+
 		private readonly DatabaseAdapter $connection;
 
 		/**
@@ -58,11 +61,16 @@
 		 * it calls can actually be read back with `isTrigger` ObjectQuel metadata —
 		 * otherwise it's either not ours, or not a binding at all (e.g. a user trigger that
 		 * happens to also call some unrelated procedure), and alter table has no reason to care.
+		 * A dialect without stored routines (SQLite) can have no bindings, so none are found.
 		 * @param string $table Physical table being altered
 		 * @return list<string> Names of binding triggers found on it; empty when none exist
-		 * @throws QuelException When the lookup fails or triggers are unsupported
+		 * @throws QuelException When the lookup fails
 		 */
 		public function findBindingTriggersOnTable(string $table): array {
+			if (!in_array($this->connection->getDatabaseType(), self::BINDING_DIALECTS, true)) {
+				return [];
+			}
+
 			$bindings = [];
 
 			foreach ($this->listTriggerBodies($table) as ['trigger_name' => $name, 'body' => $body]) {
