@@ -33,14 +33,17 @@
 	 * Bypasses the `retrieve` pipeline entirely — none of it applies to a DDL
 	 * statement with no rows to return.
 	 *
-	 * Regardless of their declared order in the statement, `drop index`
-	 * sub-operations run first, then column and primary-key sub-operations,
-	 * then `add index` sub-operations. An index on a column added in the
-	 * same statement so has something to index by the time it runs (see
-	 * objectquel-index-clause-design.md, decision 3), and an index on a
-	 * column dropped in the same statement is gone before the column is:
-	 * MySQL removes such an index along with its last column, and SQLite
-	 * and SQL Server refuse to drop a column an index still covers.
+	 * Column and primary-key sub-operations run before index
+	 * sub-operations, so an index on a column added in the same statement
+	 * has something to index by the time it runs (see
+	 * objectquel-index-clause-design.md, decision 3). Index sub-operations
+	 * keep their declared order among themselves, so an index can be added
+	 * before the one it replaces is dropped: MySQL refuses to drop an index
+	 * a foreign key still needs. The one exception is a `drop index` whose
+	 * index covers a column the statement drops or retypes: it runs before
+	 * the column changes, since MySQL removes such an index along with its
+	 * last column, and SQLite and SQL Server refuse to drop or retype a
+	 * column an index still covers.
 	 *
 	 * A `primary key (...)`/`drop primary key` sub-operation needs one
 	 * piece of schema information QuelToSQLAlter has no connection to look
@@ -195,42 +198,73 @@
 				$primaryKeyState->getConstraintName()
 			);
 
-			return array_merge($this->compileDropIndexSql($statement), $statements, $this->compileAddIndexSql($statement));
+			$earlyDrops = $this->dropsOfIndexesOnChangedColumns($statement);
+
+			return array_merge(
+				$this->compileIndexSql($statement, $earlyDrops, true),
+				$statements,
+				$this->compileIndexSql($statement, $earlyDrops, false)
+			);
 		}
 
 		/**
-		 * Compiles the SQL for this statement's `drop index` sub-operations,
-		 * delegating to DestroyIndexExecutor's own compileSql().
+		 * The `drop index` sub-operations whose index covers a column this
+		 * statement drops or retypes: these have to run before the column
+		 * change. Only then is the schema read, to learn each index's columns.
 		 * @param AstAlterTable $statement
+		 * @return list<string> Names of the indexes to drop first
+		 */
+		private function dropsOfIndexesOnChangedColumns(AstAlterTable $statement): array {
+			$changedColumns = [];
+			$droppedIndexes = [];
+
+			foreach ($statement->getOperations() as $operation) {
+				if ($operation instanceof AstAlterDropColumn) {
+					$changedColumns[] = $operation->getColumnName();
+				} elseif ($operation instanceof AstAlterRetypeColumn) {
+					$changedColumns[] = $operation->getColumn()->getName();
+				} elseif ($operation instanceof AstAlterDropIndex) {
+					$droppedIndexes[] = $operation->getIndexName();
+				}
+			}
+
+			if ($changedColumns === [] || $droppedIndexes === []) {
+				return [];
+			}
+
+			$indexes = $this->connection->getIndexes($statement->getTableName());
+			$earlyDrops = [];
+
+			foreach ($droppedIndexes as $indexName) {
+				if (array_intersect($indexes[$indexName]['columns'] ?? [], $changedColumns) !== []) {
+					$earlyDrops[] = $indexName;
+				}
+			}
+
+			return $earlyDrops;
+		}
+
+		/**
+		 * Compiles the SQL for this statement's index sub-operations, in
+		 * declared order: either only the drops listed in $earlyDrops, or
+		 * every other `add index` and `drop index`. Delegates to
+		 * CreateIndexExecutor/DestroyIndexExecutor's own compileSql().
+		 * @param AstAlterTable $statement
+		 * @param list<string> $earlyDrops Names of the indexes dropped before the column changes
+		 * @param bool $early True for the early drops, false for the rest
 		 * @return list<string>
 		 * @throws QuelException If a sub-operation isn't representable on
 		 *         the connected engine
 		 */
-		private function compileDropIndexSql(AstAlterTable $statement): array {
+		private function compileIndexSql(AstAlterTable $statement, array $earlyDrops, bool $early): array {
 			$statements = [];
 
 			foreach ($statement->getOperations() as $operation) {
 				if ($operation instanceof AstAlterDropIndex) {
-					$statements[] = $this->destroyIndexExecutor->compileSql(new AstDestroyIndex($operation->getIndexName(), $statement->getTableName()));
-				}
-			}
-
-			return array_merge([], ...$statements);
-		}
-
-		/**
-		 * Compiles the SQL for this statement's `add index` sub-operations,
-		 * delegating to CreateIndexExecutor's own compileSql().
-		 * @param AstAlterTable $statement
-		 * @return list<string>
-		 * @throws QuelException If a sub-operation isn't representable on
-		 *         the connected engine
-		 */
-		private function compileAddIndexSql(AstAlterTable $statement): array {
-			$statements = [];
-
-			foreach ($statement->getOperations() as $operation) {
-				if ($operation instanceof AstAlterAddIndex) {
+					if (in_array($operation->getIndexName(), $earlyDrops, true) === $early) {
+						$statements[] = $this->destroyIndexExecutor->compileSql(new AstDestroyIndex($operation->getIndexName(), $statement->getTableName()));
+					}
+				} elseif ($operation instanceof AstAlterAddIndex && !$early) {
 					$statements[] = $this->createIndexExecutor->compileSql(AstCreateIndex::fromEntry($statement->getTableName(), $operation));
 				}
 			}
