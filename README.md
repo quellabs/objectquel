@@ -22,15 +22,6 @@ $results = $entityManager->executeQuery('
 composer require quellabs/objectquel
 ```
 
-## Upgrading to 2.0
-
-Version 2.0 changes relationship annotations: `@OneToMany` and the non-owning form of `@OneToOne` are replaced by `@InverseOf(targetEntity=..., relation="...")`. `@OneToOne` now marks only the side that owns the foreign key. For example:
-
-```php
-/** @Orm\InverseOf(targetEntity=PostEntity::class, relation="user") */
-public CollectionInterface $posts;
-```
-
 ## Quick start
 
 ```php
