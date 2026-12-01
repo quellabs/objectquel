@@ -734,24 +734,15 @@
 				return $columnRef;
 			}
 			
-			// In SORT context, find the Column annotation for this property so we can
-			// inspect nullability and type. Filter to Column instances only since a
-			// property may carry multiple annotation types (e.g. Index, Relation).
-			$metadata = $this->entityStore->getMetadata($entityName);
-			$annotations = $metadata->getAnnotations();
-			$columnAnnotations = array_values(array_filter(
-				$annotations[$propertyName] ?? [],
-				fn($annotation) => $annotation instanceof Column
-			));
-			
+			// In SORT context, the Column annotation's nullability and type decide the NULL handling
+			$columnAnnotation = $this->findColumnAnnotation($entityName, $propertyName);
+
 			// No Column annotation found — can't determine nullability, return as-is.
-			if (empty($columnAnnotations)) {
+			if ($columnAnnotation === null) {
 				return $columnRef;
 			}
-			
+
 			// Non-nullable columns sort correctly without COALESCE.
-			$columnAnnotation = $columnAnnotations[0];
-			
 			if (!$columnAnnotation->isNullable()) {
 				return $columnRef;
 			}
@@ -759,6 +750,25 @@
 			// Nullable columns sort as their type's zero value, so NULLs land in the same place on every engine
 			$default = $this->sortDefaultForNull(strtolower($columnAnnotation->getType()));
 			return $default === null ? $columnRef : "COALESCE({$columnRef}, {$default})";
+		}
+
+		/**
+		 * Returns the Column annotation of an entity property, or null when the property has none.
+		 * @param string $entityName Entity class name
+		 * @param string $propertyName Property name
+		 * @return Column|null
+		 */
+		private function findColumnAnnotation(string $entityName, string $propertyName): ?Column {
+			$annotations = $this->entityStore->getMetadata($entityName)->getAnnotations();
+
+			// A property may also carry other annotations, such as Index or a relation
+			foreach ($annotations[$propertyName] ?? [] as $annotation) {
+				if ($annotation instanceof Column) {
+					return $annotation;
+				}
+			}
+
+			return null;
 		}
 
 		/**
@@ -1013,13 +1023,22 @@
 		 * @param AstInterface $left The tested operand
 		 * @param string $leftResult Already-generated SQL for the tested operand
 		 * @return string Parenthesized SQL condition
-		 * @throws \RuntimeException On MySQL before 8.0
+		 * @throws \RuntimeException On MySQL before 8.0, or on MySQL for a binary or blob column
 		 */
 		private function buildClassRegexMatch(AstString $pattern, AstInterface $left, string $leftResult): string {
 			// MySQL before 8.0 has only the byte-wise Henry Spencer REGEXP, which rejects (?s) and \z and reads \ inside a class literally
 			if ($this->platform->getDatabaseType() === 'mysql' && !$this->platform->supportsRegexpLike()) {
 				throw new \RuntimeException(
 					'Character classes in string patterns require MySQL 8.0 or later; ' .
+					'escape a literal [ or ] with a backslash.'
+				);
+			}
+
+			// MySQL's regex functions reject binary strings (ER_CHARACTER_SET_MISMATCH from 8.0.22)
+			if ($this->platform->getDatabaseType() === 'mysql' && $this->isBinaryColumn($left)) {
+				throw new \RuntimeException(
+					"Character classes in string patterns are not supported on MySQL binary or blob columns, " .
+					"because MySQL's regular expression functions reject binary strings; " .
 					'escape a literal [ or ] with a backslash.'
 				);
 			}
@@ -1035,6 +1054,29 @@
 			}
 
 			return '(' . $this->buildLike($leftResult, WildcardPattern::toSqlLike($pattern), '') . " AND {$regexMatch})";
+		}
+
+		/**
+		 * Returns true when the operand is a plain entity column (range.column) mapped to a binary or blob type.
+		 * @param AstInterface $operand The tested operand
+		 * @return bool
+		 */
+		private function isBinaryColumn(AstInterface $operand): bool {
+			if (!$operand instanceof AstIdentifier) {
+				return false;
+			}
+
+			$entityName = $operand->getEntityName();
+			$columnNode = $operand->getNext();
+
+			// A longer chain is a JSON path, whose extracted value is not binary
+			if (empty($entityName) || $columnNode === null || $columnNode->hasNext()) {
+				return false;
+			}
+
+			$column = $this->findColumnAnnotation($entityName, $columnNode->getName());
+
+			return $column !== null && in_array(strtolower($column->getType()), ['binary', 'blob'], true);
 		}
 		
 		/**
