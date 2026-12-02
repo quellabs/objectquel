@@ -347,6 +347,12 @@ PHP;
 					continue;
 				}
 				
+				// Static methods need no lazy initialization, and PHP forbids redeclaring a
+				// static method as an instance method or overriding a final one.
+				if ($this->reflectionHandler->methodIsStatic($entity, $method) || $this->reflectionHandler->methodIsFinal($entity, $method)) {
+					continue;
+				}
+				
 				// Gather everything needed to reconstruct the method signature in the proxy.
 				$returnType = $this->reflectionHandler->getMethodReturnType($entity, $method);
 				$returnTypeNullable = $this->reflectionHandler->methodReturnTypeIsNullable($entity, $method);

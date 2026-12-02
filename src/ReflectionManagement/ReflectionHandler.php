@@ -353,6 +353,34 @@
 		}
 		
 		/**
+		 * Returns whether the given method is static.
+		 * @param class-string|object $class The class name or object
+		 * @param string $method The name of the method
+		 * @return bool False when the method does not exist
+		 */
+		public function methodIsStatic(object|string $class, string $method): bool {
+			try {
+				return $this->getReflectionClass($class)->getMethod($method)->isStatic();
+			} catch (\ReflectionException $e) {
+				return false;
+			}
+		}
+		
+		/**
+		 * Returns whether the given method is final.
+		 * @param class-string|object $class The class name or object
+		 * @param string $method The name of the method
+		 * @return bool False when the method does not exist
+		 */
+		public function methodIsFinal(object|string $class, string $method): bool {
+			try {
+				return $this->getReflectionClass($class)->getMethod($method)->isFinal();
+			} catch (\ReflectionException $e) {
+				return false;
+			}
+		}
+		
+		/**
 		 * Returns the visibility (public, protected, or private) of a specified method in a given class.
 		 * @param class-string|object $class The class name to inspect.
 		 * @param string $method The method name to fetch the visibility for.
