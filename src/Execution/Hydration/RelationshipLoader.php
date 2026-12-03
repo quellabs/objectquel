@@ -128,8 +128,7 @@
 			$entityClass = $this->entityStore->normalizeEntityClass($entity);
 			$mapping = $this->resolveOwningRelationMapping($entityClass, $property);
 
-			// Reads every local FK component at once: all null means no relation to resolve
-			// (returns null here), a partly null composite FK fails clearly in readForeignKey().
+			// Reads every local FK component at once; any null component means no relation to resolve.
 			$foreignKey = $this->readForeignKey($entity, $entityClass, $property, $mapping);
 
 			if ($foreignKey === null) {
@@ -171,8 +170,8 @@
 			$entityClass = $this->entityStore->normalizeEntityClass($entity);
 			$mapping = $this->resolveOwningRelationMapping($entityClass, $property);
 
-			// Reads every local FK component at once. All null clears the relationship;
-			// a partly null composite FK fails clearly rather than building a partial proxy.
+			// Reads every local FK component at once. Any null component clears the relationship
+			// rather than building a partial proxy.
 			$foreignKey = $this->readForeignKey($entity, $entityClass, $property, $mapping);
 
 			if ($foreignKey === null) {
@@ -228,19 +227,20 @@
 
 		/**
 		 * Reads every local FK component of an owning relation from $entity at once.
-		 * Returns null when every component is null (no relation to resolve). A partly
-		 * null composite FK, or a component whose value isn't int|string, fails clearly
-		 * rather than being silently treated as a (wrong) single-column lookup.
+		 * Returns null when any component is null: like a database composite foreign
+		 * key (MATCH SIMPLE), a partly null key references nothing. That is the normal
+		 * shape of an optional reference sharing a non-null column such as a tenant id,
+		 * e.g. (tenantId, categoryCode) with no category set. A component whose
+		 * value isn't int|string fails clearly.
 		 * @param object $entity
 		 * @param string $entityClass
 		 * @param string $property
 		 * @param RelationColumnMapping $mapping
-		 * @return array<string, int|string>|null Target property name => value, or null
+		 * @return array<string, int|string>|null Target property name => value, or null when there is no relation
 		 * @throws HydrationException
 		 */
 		private function readForeignKey(object $entity, string $entityClass, string $property, RelationColumnMapping $mapping): ?array {
 			$foreignKey = [];
-			$anyNonNull = false;
 			$anyNull = false;
 
 			foreach ($mapping->pairs as $pair) {
@@ -258,20 +258,11 @@
 					);
 				}
 
-				$anyNonNull = true;
 				$foreignKey[$pair->targetProperty] = $value;
 			}
 
-			if (!$anyNonNull) {
-				return null;
-			}
-
 			if ($anyNull) {
-				throw new HydrationException(
-					"Relation '{$property}' on '{$entityClass}' has a partially-null composite foreign key " .
-					"(" . implode(', ', $mapping->localProperties()) . "); either every local column must be " .
-					"set, or all of them must be null."
-				);
+				return null;
 			}
 
 			return $foreignKey;
