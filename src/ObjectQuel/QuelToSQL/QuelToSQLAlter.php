@@ -91,7 +91,7 @@
 				$columnOperations[] = $operation;
 			}
 
-			if ($this->usesNativeDropClause() && $this->changesPrimaryKey($columnOperations)) {
+			if ($this->requiresSingleStatementPrimaryKeyChange() && $this->changesPrimaryKey($columnOperations)) {
 				$statements = $this->compileMysqlPrimaryKeyChange($tableName, $columnOperations, $existingPrimaryKeyColumns);
 			} else {
 				$statements = $this->compileColumnOperations($tableName, $columnOperations, $existingPrimaryKeyColumns, $existingPrimaryKeyConstraintName);
@@ -642,13 +642,22 @@
 		}
 
 		/**
-		 * Whether the connected engine drops a named constraint via its own
-		 * dedicated clause (`DROP PRIMARY KEY`/`DROP FOREIGN KEY`) rather
-		 * than the general-purpose `DROP CONSTRAINT` every other dialect
-		 * uses. True only for MySQL/MariaDB.
+		 * Whether the connected engine drops a primary or foreign key via a
+		 * dedicated clause (`DROP PRIMARY KEY`/`DROP FOREIGN KEY`) rather than
+		 * the general-purpose `DROP CONSTRAINT`. True only for MySQL/MariaDB.
 		 * @return bool
 		 */
 		private function usesNativeDropClause(): bool {
+			return in_array($this->platform->getDatabaseType(), ['mysql', 'mariadb'], true);
+		}
+
+		/**
+		 * Whether a primary-key change must share one ALTER TABLE with the
+		 * column sub-operations because the engine validates AUTO_INCREMENT
+		 * columns after each statement. True only for MySQL/MariaDB.
+		 * @return bool
+		 */
+		private function requiresSingleStatementPrimaryKeyChange(): bool {
 			return in_array($this->platform->getDatabaseType(), ['mysql', 'mariadb'], true);
 		}
 
