@@ -141,8 +141,8 @@
 
 		/**
 		 * MySQL/MariaDB: compiles column and primary-key sub-operations in declaration order, folding
-		 * consecutive add/drop/retype/key operations into one ALTER TABLE, because an AUTO_INCREMENT
-		 * column must be a key after every statement (see groupMysqlStatements()).
+		 * consecutive ones into one ALTER TABLE, because an AUTO_INCREMENT column must be a key after
+		 * every statement. A backfill's DROP DEFAULT follows its statement (see groupMysqlStatements()).
 		 * @param string $tableName
 		 * @param list<AstAlterOperation> $operations
 		 * @param string[] $existingPrimaryKeyColumns
@@ -154,15 +154,15 @@
 			$hasPrimaryKey = $existingPrimaryKeyColumns !== [];
 
 			foreach ($this->groupMysqlStatements($operations) as $group) {
-				if ($this->needsOwnStatements($group[0])) {
-					$statements = [...$statements, ...$this->compileColumnOperations($tableName, $group, $existingPrimaryKeyColumns, null)];
-					continue;
-				}
-
 				$clauses = [];
+				$dropDefaultStatements = [];
 
 				foreach ($group as $operation) {
 					$clauses = [...$clauses, ...$this->mysqlCombinedClauses($tableName, $operation, $hasPrimaryKey)];
+
+					if ($operation instanceof AstAlterAddColumn && $operation->getBackfillValue() !== null) {
+						$dropDefaultStatements[] = $this->dropDefaultStatement($tableName, $operation->getColumn()->getName());
+					}
 
 					if ($this->isPrimaryKeyOperation($operation)) {
 						$hasPrimaryKey = $operation instanceof AstAlterSetPrimaryKey;
@@ -172,6 +172,8 @@
 				if ($clauses !== []) {
 					$statements[] = sprintf('ALTER TABLE %s %s', $this->quotedTable($tableName), implode(', ', $clauses));
 				}
+
+				$statements = [...$statements, ...$dropDefaultStatements];
 			}
 
 			return $statements;
@@ -179,8 +181,7 @@
 
 		/**
 		 * Splits operations, in declaration order, into groups that each compile to one ALTER TABLE.
-		 * A rename or backfilled add is a group of its own; a group also ends before an operation
-		 * that touches a column the group already touches, or before a second primary-key change.
+		 * A group ends before an operation that conflicts with it (see conflictsWithGroup()).
 		 * @param list<AstAlterOperation> $operations
 		 * @return list<list<AstAlterOperation>>
 		 */
@@ -189,16 +190,9 @@
 			$current = [];
 
 			foreach ($operations as $operation) {
-				$startsNewGroup = $this->needsOwnStatements($operation) || $this->conflictsWithGroup($operation, $current);
-
-				if ($startsNewGroup && $current !== []) {
+				if ($current !== [] && $this->conflictsWithGroup($operation, $current)) {
 					$groups[] = $current;
 					$current = [];
-				}
-
-				if ($this->needsOwnStatements($operation)) {
-					$groups[] = [$operation];
-					continue;
 				}
 
 				$current[] = $operation;
@@ -212,38 +206,30 @@
 		}
 
 		/**
-		 * Whether an operation cannot share an ALTER TABLE with others: a rename, or an add whose
-		 * backfill needs a follow-up statement to drop its transient default.
-		 * @param AstAlterOperation $operation
-		 * @return bool
-		 */
-		private function needsOwnStatements(AstAlterOperation $operation): bool {
-			if ($operation instanceof AstAlterRenameColumn) {
-				return true;
-			}
-
-			return $operation instanceof AstAlterAddColumn && $operation->getBackfillValue() !== null;
-		}
-
-		/**
 		 * Whether an operation must run after the group's statement: it touches a column the group
-		 * already touches, or both it and the group change the primary key.
+		 * already touches, both it and the group change the primary key, or it renames a column
+		 * that a key change in the group names (the key would resolve against the new name).
 		 * @param AstAlterOperation $operation
 		 * @param list<AstAlterOperation> $group
 		 * @return bool
 		 */
 		private function conflictsWithGroup(AstAlterOperation $operation, array $group): bool {
-			$columnName = $this->touchedColumnName($operation);
+			$columnNames = $this->touchedColumnNames($operation);
 
 			foreach ($group as $grouped) {
 				if ($this->isPrimaryKeyOperation($operation) && $this->isPrimaryKeyOperation($grouped)) {
 					return true;
 				}
 
-				$groupedColumnName = $this->touchedColumnName($grouped);
+				if ($this->namesOverlap($columnNames, $this->touchedColumnNames($grouped))) {
+					return true;
+				}
 
-				// MySQL column names are case-insensitive.
-				if ($columnName !== null && $groupedColumnName !== null && strcasecmp($columnName, $groupedColumnName) === 0) {
+				if (
+					$operation instanceof AstAlterRenameColumn &&
+					$grouped instanceof AstAlterSetPrimaryKey &&
+					$this->namesOverlap([$operation->getOldName()], $grouped->getColumns())
+				) {
 					return true;
 				}
 			}
@@ -252,20 +238,43 @@
 		}
 
 		/**
-		 * The column an add, drop, or retype operation changes; null for any other operation.
+		 * The columns an add, drop, retype, or rename operation changes; none for any other operation.
+		 * A rename changes both its old and its new name.
 		 * @param AstAlterOperation $operation
-		 * @return string|null
+		 * @return list<string>
 		 */
-		private function touchedColumnName(AstAlterOperation $operation): ?string {
+		private function touchedColumnNames(AstAlterOperation $operation): array {
 			if ($operation instanceof AstAlterAddColumn || $operation instanceof AstAlterRetypeColumn) {
-				return $operation->getColumn()->getName();
+				return [$operation->getColumn()->getName()];
 			}
 
 			if ($operation instanceof AstAlterDropColumn) {
-				return $operation->getColumnName();
+				return [$operation->getColumnName()];
 			}
 
-			return null;
+			if ($operation instanceof AstAlterRenameColumn) {
+				return [$operation->getOldName(), $operation->getNewName()];
+			}
+
+			return [];
+		}
+
+		/**
+		 * Whether two lists of column names share a name, compared case-insensitively as MySQL does.
+		 * @param string[] $names
+		 * @param string[] $otherNames
+		 * @return bool
+		 */
+		private function namesOverlap(array $names, array $otherNames): bool {
+			foreach ($names as $name) {
+				foreach ($otherNames as $otherName) {
+					if (strcasecmp($name, $otherName) === 0) {
+						return true;
+					}
+				}
+			}
+
+			return false;
 		}
 
 		/**
@@ -288,6 +297,12 @@
 		 */
 		private function mysqlCombinedClauses(string $tableName, AstAlterOperation $operation, bool $hasPrimaryKey): array {
 			if ($operation instanceof AstAlterAddColumn) {
+				$backfillValue = $operation->getBackfillValue();
+
+				if ($backfillValue !== null) {
+					return [$this->addColumnWithDefaultClause($operation->getColumn(), $backfillValue)];
+				}
+
 				return [$this->addColumnClause($operation->getColumn())];
 			}
 
@@ -297,6 +312,10 @@
 
 			if ($operation instanceof AstAlterRetypeColumn) {
 				return [$this->modifyColumnClause($operation->getColumn())];
+			}
+
+			if ($operation instanceof AstAlterRenameColumn) {
+				return [$this->renameColumnClause($operation)];
 			}
 
 			if ($operation instanceof AstAlterDropPrimaryKey) {
@@ -387,10 +406,10 @@
 		 */
 		private function compileAddColumnWithBackfill(string $tableName, AstColumnDefinition $column, string $backfillValue, string $dialect): array {
 			$table = $this->quotedTable($tableName);
-			$columnDef = $this->renderColumnDefinition($column);
-			$quotedDefault = $this->identifierQuoter->quoteStringLiteral($backfillValue);
 
 			if ($this->usesNamedDefaultConstraint()) {
+				$columnDef = $this->renderColumnDefinition($column);
+				$quotedDefault = $this->identifierQuoter->quoteStringLiteral($backfillValue);
 				$constraintName = $this->identifierQuoter->quoteIdentifier(
 					DefaultConstraintNamer::nameOrThrow($tableName, $column->getName())
 				);
@@ -401,16 +420,41 @@
 				];
 			}
 
+			$addStatement = sprintf('ALTER TABLE %s %s', $table, $this->addColumnWithDefaultClause($column, $backfillValue));
+
 			if ($dialect === 'sqlite') {
-				return [sprintf('ALTER TABLE %s ADD COLUMN %s DEFAULT %s', $table, $columnDef, $quotedDefault)];
+				return [$addStatement];
 			}
 
-			$quotedColumn = $this->identifierQuoter->quoteIdentifier($column->getName());
+			return [$addStatement, $this->dropDefaultStatement($tableName, $column->getName())];
+		}
 
-			return [
-				sprintf('ALTER TABLE %s ADD COLUMN %s DEFAULT %s', $table, $columnDef, $quotedDefault),
-				sprintf('ALTER TABLE %s ALTER COLUMN %s DROP DEFAULT', $table, $quotedColumn),
-			];
+		/**
+		 * The `ADD COLUMN ... DEFAULT 'literal'` clause that backfills existing rows.
+		 * @param AstColumnDefinition $column
+		 * @param string $backfillValue
+		 * @return string
+		 */
+		private function addColumnWithDefaultClause(AstColumnDefinition $column, string $backfillValue): string {
+			return sprintf(
+				'ADD COLUMN %s DEFAULT %s',
+				$this->renderColumnDefinition($column),
+				$this->identifierQuoter->quoteStringLiteral($backfillValue)
+			);
+		}
+
+		/**
+		 * The statement that drops a backfilled column's transient default.
+		 * @param string $tableName
+		 * @param string $columnName
+		 * @return string
+		 */
+		private function dropDefaultStatement(string $tableName, string $columnName): string {
+			return sprintf(
+				'ALTER TABLE %s ALTER COLUMN %s DROP DEFAULT',
+				$this->quotedTable($tableName),
+				$this->identifierQuoter->quoteIdentifier($columnName)
+			);
 		}
 
 		/**
@@ -448,9 +492,17 @@
 				return "EXEC sp_rename N'{$target}', N'{$newName}', N'COLUMN'";
 			}
 
+			return sprintf('ALTER TABLE %s %s', $this->quotedTable($tableName), $this->renameColumnClause($operation));
+		}
+
+		/**
+		 * The `RENAME COLUMN ... TO ...` clause (every dialect except SQL Server).
+		 * @param AstAlterRenameColumn $operation
+		 * @return string
+		 */
+		private function renameColumnClause(AstAlterRenameColumn $operation): string {
 			return sprintf(
-				'ALTER TABLE %s RENAME COLUMN %s TO %s',
-				$this->quotedTable($tableName),
+				'RENAME COLUMN %s TO %s',
 				$this->identifierQuoter->quoteIdentifier($operation->getOldName()),
 				$this->identifierQuoter->quoteIdentifier($operation->getNewName())
 			);
