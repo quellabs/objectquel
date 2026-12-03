@@ -54,17 +54,9 @@
 		}
 
 		/**
-		 * Compiles every column, primary-key, and foreign-key sub-operation
-		 * of an `alter` statement to SQL, in three fixed phases rather than
-		 * declaration order: `drop foreign key` first (so a column it
-		 * constrains can be dropped afterward in the same statement),
-		 * column/primary-key ops next in declaration order, `add foreign
-		 * key` last (so it can reference a column added earlier in the
-		 * same statement). Index sub-operations are silently skipped here
-		 * (see class docblock) — the caller compiles those separately.
-		 * On MySQL/MariaDB a primary-key change is compiled together with the
-		 * column sub-operations into one statement; see
-		 * compileMysqlPrimaryKeyChange().
+		 * Compiles an `alter` statement's column, primary-key, and foreign-key sub-operations:
+		 * `drop foreign key` first, column/primary-key ops in declaration order, `add foreign key`
+		 * last. Index sub-operations are skipped; the caller compiles those.
 		 * @param AstAlterTable $statement
 		 * @param string[] $existingPrimaryKeyColumns Resolved by the caller via schema introspection; only consulted when the statement contains a primary-key sub-operation
 		 * @param string|null $existingPrimaryKeyConstraintName Resolved by the caller; required only on pgsql/sqlsrv when a primary-key sub-operation must first drop an existing key
@@ -148,16 +140,9 @@
 		}
 
 		/**
-		 * MySQL/MariaDB: compiles a primary-key change and the column
-		 * sub-operations into one ALTER TABLE. MySQL validates an
-		 * AUTO_INCREMENT column against the table definition after each
-		 * statement — it must be a key — so neither adding an identity column
-		 * that becomes the new key, nor dropping the key of an identity
-		 * column that the same statement drops, can be split over statements.
-		 * Renames and backfilled additions stay separate statements, emitted
-		 * first in declaration order: a backfill needs a statement of its
-		 * own to drop its transient default, and running renames first lets
-		 * the key name the renamed column.
+		 * MySQL/MariaDB: compiles column and primary-key sub-operations in declaration order, folding
+		 * consecutive add/drop/retype/key operations into one ALTER TABLE, because an AUTO_INCREMENT
+		 * column must be a key after every statement (see groupMysqlStatements()).
 		 * @param string $tableName
 		 * @param list<AstAlterOperation> $operations
 		 * @param string[] $existingPrimaryKeyColumns
@@ -165,42 +150,168 @@
 		 * @throws QuelException
 		 */
 		private function compileMysqlPrimaryKeyChange(string $tableName, array $operations, array $existingPrimaryKeyColumns): array {
-			$separateStatements = [];
-			$clauses = [];
+			$statements = [];
 			$hasPrimaryKey = $existingPrimaryKeyColumns !== [];
 
-			foreach ($operations as $operation) {
-				if ($operation instanceof AstAlterRenameColumn) {
-					$separateStatements[] = $this->compileRenameColumn($tableName, $operation);
+			foreach ($this->groupMysqlStatements($operations) as $group) {
+				if ($this->needsOwnStatements($group[0])) {
+					$statements = [...$statements, ...$this->compileColumnOperations($tableName, $group, $existingPrimaryKeyColumns, null)];
 					continue;
 				}
 
-				if ($operation instanceof AstAlterAddColumn && $operation->getBackfillValue() !== null) {
-					$separateStatements = [...$separateStatements, ...$this->compileAddColumn($tableName, $operation)];
-					continue;
-				}
+				$clauses = [];
 
-				if ($operation instanceof AstAlterAddColumn) {
-					$clauses[] = $this->addColumnClause($operation->getColumn());
-				} elseif ($operation instanceof AstAlterDropColumn) {
-					$clauses[] = $this->dropColumnClause($operation);
-				} elseif ($operation instanceof AstAlterRetypeColumn) {
-					$clauses[] = $this->modifyColumnClause($operation->getColumn());
-				} elseif ($operation instanceof AstAlterDropPrimaryKey) {
-					$this->assertHasPrimaryKey($tableName, $hasPrimaryKey);
-					$clauses[] = 'DROP PRIMARY KEY';
-					$hasPrimaryKey = false;
-				} elseif ($operation instanceof AstAlterSetPrimaryKey) {
-					if ($hasPrimaryKey) {
-						$clauses[] = 'DROP PRIMARY KEY';
+				foreach ($group as $operation) {
+					$clauses = [...$clauses, ...$this->mysqlCombinedClauses($tableName, $operation, $hasPrimaryKey)];
+
+					if ($this->isPrimaryKeyOperation($operation)) {
+						$hasPrimaryKey = $operation instanceof AstAlterSetPrimaryKey;
 					}
+				}
 
-					$clauses[] = $this->addPrimaryKeyClause($operation);
-					$hasPrimaryKey = true;
+				if ($clauses !== []) {
+					$statements[] = sprintf('ALTER TABLE %s %s', $this->quotedTable($tableName), implode(', ', $clauses));
 				}
 			}
 
-			return [...$separateStatements, sprintf('ALTER TABLE %s %s', $this->quotedTable($tableName), implode(', ', $clauses))];
+			return $statements;
+		}
+
+		/**
+		 * Splits operations, in declaration order, into groups that each compile to one ALTER TABLE.
+		 * A rename or backfilled add is a group of its own; a group also ends before an operation
+		 * that touches a column the group already touches, or before a second primary-key change.
+		 * @param list<AstAlterOperation> $operations
+		 * @return list<list<AstAlterOperation>>
+		 */
+		private function groupMysqlStatements(array $operations): array {
+			$groups = [];
+			$current = [];
+
+			foreach ($operations as $operation) {
+				$startsNewGroup = $this->needsOwnStatements($operation) || $this->conflictsWithGroup($operation, $current);
+
+				if ($startsNewGroup && $current !== []) {
+					$groups[] = $current;
+					$current = [];
+				}
+
+				if ($this->needsOwnStatements($operation)) {
+					$groups[] = [$operation];
+					continue;
+				}
+
+				$current[] = $operation;
+			}
+
+			if ($current !== []) {
+				$groups[] = $current;
+			}
+
+			return $groups;
+		}
+
+		/**
+		 * Whether an operation cannot share an ALTER TABLE with others: a rename, or an add whose
+		 * backfill needs a follow-up statement to drop its transient default.
+		 * @param AstAlterOperation $operation
+		 * @return bool
+		 */
+		private function needsOwnStatements(AstAlterOperation $operation): bool {
+			if ($operation instanceof AstAlterRenameColumn) {
+				return true;
+			}
+
+			return $operation instanceof AstAlterAddColumn && $operation->getBackfillValue() !== null;
+		}
+
+		/**
+		 * Whether an operation must run after the group's statement: it touches a column the group
+		 * already touches, or both it and the group change the primary key.
+		 * @param AstAlterOperation $operation
+		 * @param list<AstAlterOperation> $group
+		 * @return bool
+		 */
+		private function conflictsWithGroup(AstAlterOperation $operation, array $group): bool {
+			$columnName = $this->touchedColumnName($operation);
+
+			foreach ($group as $grouped) {
+				if ($this->isPrimaryKeyOperation($operation) && $this->isPrimaryKeyOperation($grouped)) {
+					return true;
+				}
+
+				$groupedColumnName = $this->touchedColumnName($grouped);
+
+				// MySQL column names are case-insensitive.
+				if ($columnName !== null && $groupedColumnName !== null && strcasecmp($columnName, $groupedColumnName) === 0) {
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		/**
+		 * The column an add, drop, or retype operation changes; null for any other operation.
+		 * @param AstAlterOperation $operation
+		 * @return string|null
+		 */
+		private function touchedColumnName(AstAlterOperation $operation): ?string {
+			if ($operation instanceof AstAlterAddColumn || $operation instanceof AstAlterRetypeColumn) {
+				return $operation->getColumn()->getName();
+			}
+
+			if ($operation instanceof AstAlterDropColumn) {
+				return $operation->getColumnName();
+			}
+
+			return null;
+		}
+
+		/**
+		 * Whether the operation sets or drops the primary key.
+		 * @param AstAlterOperation $operation
+		 * @return bool
+		 */
+		private function isPrimaryKeyOperation(AstAlterOperation $operation): bool {
+			return $operation instanceof AstAlterSetPrimaryKey || $operation instanceof AstAlterDropPrimaryKey;
+		}
+
+		/**
+		 * The MySQL/MariaDB ALTER TABLE clauses for one operation in a combined statement.
+		 * Index sub-operations yield none; the caller compiles those.
+		 * @param string $tableName
+		 * @param AstAlterOperation $operation
+		 * @param bool $hasPrimaryKey Whether the table has a primary key before this operation
+		 * @return list<string>
+		 * @throws QuelException
+		 */
+		private function mysqlCombinedClauses(string $tableName, AstAlterOperation $operation, bool $hasPrimaryKey): array {
+			if ($operation instanceof AstAlterAddColumn) {
+				return [$this->addColumnClause($operation->getColumn())];
+			}
+
+			if ($operation instanceof AstAlterDropColumn) {
+				return [$this->dropColumnClause($operation)];
+			}
+
+			if ($operation instanceof AstAlterRetypeColumn) {
+				return [$this->modifyColumnClause($operation->getColumn())];
+			}
+
+			if ($operation instanceof AstAlterDropPrimaryKey) {
+				$this->assertHasPrimaryKey($tableName, $hasPrimaryKey);
+
+				return ['DROP PRIMARY KEY'];
+			}
+
+			if ($operation instanceof AstAlterSetPrimaryKey) {
+				$addClause = $this->addPrimaryKeyClause($operation);
+
+				return $hasPrimaryKey ? ['DROP PRIMARY KEY', $addClause] : [$addClause];
+			}
+
+			return [];
 		}
 
 		/**
