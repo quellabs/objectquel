@@ -42,7 +42,9 @@
 	 *    retypes: MySQL removes such an index along with its last column,
 	 *    and SQLite and SQL Server refuse to drop or retype a column an
 	 *    index still covers;
-	 * 3. column and primary-key sub-operations, in declared order;
+	 * 3. column and primary-key sub-operations, in declared order (on
+	 *    MySQL/MariaDB, a primary-key change and the column operations
+	 *    share one statement; see QuelToSQLAlter::compileMysqlPrimaryKeyChange());
 	 * 4. every other `add index` and `drop index`, in declared order, so an
 	 *    index on a column added in phase 3 has something to index (see
 	 *    objectquel-index-clause-design.md, decision 3), and an index can be

@@ -13,6 +13,7 @@
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterDropColumn;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterDropForeignKey;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterDropPrimaryKey;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterOperation;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterRenameColumn;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterRetypeColumn;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstAlterSetPrimaryKey;
@@ -61,6 +62,9 @@
 		 * key` last (so it can reference a column added earlier in the
 		 * same statement). Index sub-operations are silently skipped here
 		 * (see class docblock) — the caller compiles those separately.
+		 * On MySQL/MariaDB a primary-key change is compiled together with the
+		 * column sub-operations into one statement; see
+		 * compileMysqlPrimaryKeyChange().
 		 * @param AstAlterTable $statement
 		 * @param string[] $existingPrimaryKeyColumns Resolved by the caller via schema introspection; only consulted when the statement contains a primary-key sub-operation
 		 * @param string|null $existingPrimaryKeyConstraintName Resolved by the caller; required only on pgsql/sqlsrv when a primary-key sub-operation must first drop an existing key
@@ -69,7 +73,7 @@
 		 */
 		public function convertToSQL(AstAlterTable $statement, array $existingPrimaryKeyColumns = [], ?string $existingPrimaryKeyConstraintName = null): array {
 			$tableName = $statement->getTableName();
-			$statements = [];
+			$columnOperations = [];
 			$dropForeignKeyStatements = [];
 			$addForeignKeyStatements = [];
 
@@ -84,6 +88,32 @@
 					continue;
 				}
 
+				$columnOperations[] = $operation;
+			}
+
+			if ($this->usesNativeDropClause() && $this->changesPrimaryKey($columnOperations)) {
+				$statements = $this->compileMysqlPrimaryKeyChange($tableName, $columnOperations, $existingPrimaryKeyColumns);
+			} else {
+				$statements = $this->compileColumnOperations($tableName, $columnOperations, $existingPrimaryKeyColumns, $existingPrimaryKeyConstraintName);
+			}
+
+			return [...$dropForeignKeyStatements, ...$statements, ...$addForeignKeyStatements];
+		}
+
+		/**
+		 * Compiles column and primary-key sub-operations to one or more
+		 * statements each, in declaration order.
+		 * @param string $tableName
+		 * @param list<AstAlterOperation> $operations
+		 * @param string[] $existingPrimaryKeyColumns
+		 * @param string|null $existingPrimaryKeyConstraintName
+		 * @return list<string>
+		 * @throws QuelException
+		 */
+		private function compileColumnOperations(string $tableName, array $operations, array $existingPrimaryKeyColumns, ?string $existingPrimaryKeyConstraintName): array {
+			$statements = [];
+
+			foreach ($operations as $operation) {
 				$statements = [
 					...$statements,
 					...match (true) {
@@ -99,9 +129,80 @@
 				];
 			}
 
-			return [...$dropForeignKeyStatements, ...$statements, ...$addForeignKeyStatements];
+			return $statements;
 		}
-		
+
+		/**
+		 * Whether any sub-operation sets or drops the primary key.
+		 * @param list<AstAlterOperation> $operations
+		 * @return bool
+		 */
+		private function changesPrimaryKey(array $operations): bool {
+			foreach ($operations as $operation) {
+				if ($operation instanceof AstAlterSetPrimaryKey || $operation instanceof AstAlterDropPrimaryKey) {
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		/**
+		 * MySQL/MariaDB: compiles a primary-key change and the column
+		 * sub-operations into one ALTER TABLE. MySQL validates an
+		 * AUTO_INCREMENT column against the table definition after each
+		 * statement — it must be a key — so neither adding an identity column
+		 * that becomes the new key, nor dropping the key of an identity
+		 * column that the same statement drops, can be split over statements.
+		 * Renames and backfilled additions stay separate statements, emitted
+		 * first in declaration order: a backfill needs a statement of its
+		 * own to drop its transient default, and running renames first lets
+		 * the key name the renamed column.
+		 * @param string $tableName
+		 * @param list<AstAlterOperation> $operations
+		 * @param string[] $existingPrimaryKeyColumns
+		 * @return list<string>
+		 * @throws QuelException
+		 */
+		private function compileMysqlPrimaryKeyChange(string $tableName, array $operations, array $existingPrimaryKeyColumns): array {
+			$separateStatements = [];
+			$clauses = [];
+			$hasPrimaryKey = $existingPrimaryKeyColumns !== [];
+
+			foreach ($operations as $operation) {
+				if ($operation instanceof AstAlterRenameColumn) {
+					$separateStatements[] = $this->compileRenameColumn($tableName, $operation);
+					continue;
+				}
+
+				if ($operation instanceof AstAlterAddColumn && $operation->getBackfillValue() !== null) {
+					$separateStatements = [...$separateStatements, ...$this->compileAddColumn($tableName, $operation)];
+					continue;
+				}
+
+				if ($operation instanceof AstAlterAddColumn) {
+					$clauses[] = $this->addColumnClause($operation->getColumn());
+				} elseif ($operation instanceof AstAlterDropColumn) {
+					$clauses[] = $this->dropColumnClause($operation);
+				} elseif ($operation instanceof AstAlterRetypeColumn) {
+					$clauses[] = $this->modifyColumnClause($operation->getColumn());
+				} elseif ($operation instanceof AstAlterDropPrimaryKey) {
+					$this->assertHasPrimaryKey($tableName, $hasPrimaryKey);
+					$clauses[] = 'DROP PRIMARY KEY';
+					$hasPrimaryKey = false;
+				} elseif ($operation instanceof AstAlterSetPrimaryKey) {
+					if ($hasPrimaryKey) {
+						$clauses[] = 'DROP PRIMARY KEY';
+					}
+
+					$clauses[] = $this->addPrimaryKeyClause($operation);
+					$hasPrimaryKey = true;
+				}
+			}
+
+			return [...$separateStatements, sprintf('ALTER TABLE %s %s', $this->quotedTable($tableName), implode(', ', $clauses))];
+		}
+
 		/**
 		 * Quote a table name
 		 * @param string $tableName
@@ -140,10 +241,18 @@
 				return $this->compileAddColumnWithBackfill($tableName, $column, $backfillValue, $dialect);
 			}
 
-			$columnDef = $this->renderColumnDefinition($column);
-			$keyword = $dialect === 'sqlsrv' ? 'ADD' : 'ADD COLUMN';
+			return [sprintf('ALTER TABLE %s %s', $this->quotedTable($tableName), $this->addColumnClause($column))];
+		}
 
-			return [sprintf('ALTER TABLE %s %s %s', $this->quotedTable($tableName), $keyword, $columnDef)];
+		/**
+		 * The `ADD COLUMN` clause (SQL Server: `ADD`) for a new column.
+		 * @param AstColumnDefinition $column
+		 * @return string
+		 */
+		private function addColumnClause(AstColumnDefinition $column): string {
+			$keyword = $this->platform->getDatabaseType() === 'sqlsrv' ? 'ADD' : 'ADD COLUMN';
+
+			return $keyword . ' ' . $this->renderColumnDefinition($column);
 		}
 
 		/**
@@ -200,11 +309,16 @@
 		 * @return string
 		 */
 		private function compileDropColumn(string $tableName, AstAlterDropColumn $operation): string {
-			return sprintf(
-				'ALTER TABLE %s DROP COLUMN %s',
-				$this->quotedTable($tableName),
-				$this->identifierQuoter->quoteIdentifier($operation->getColumnName())
-			);
+			return sprintf('ALTER TABLE %s %s', $this->quotedTable($tableName), $this->dropColumnClause($operation));
+		}
+
+		/**
+		 * The `DROP COLUMN` clause.
+		 * @param AstAlterDropColumn $operation
+		 * @return string
+		 */
+		private function dropColumnClause(AstAlterDropColumn $operation): string {
+			return 'DROP COLUMN ' . $this->identifierQuoter->quoteIdentifier($operation->getColumnName());
 		}
 
 		/**
@@ -267,7 +381,16 @@
 		 * @return string
 		 */
 		private function compileMysqlRetype(string $tableName, AstColumnDefinition $column): string {
-			return sprintf('ALTER TABLE %s MODIFY COLUMN %s', $this->quotedTable($tableName), $this->renderColumnDefinition($column));
+			return sprintf('ALTER TABLE %s %s', $this->quotedTable($tableName), $this->modifyColumnClause($column));
+		}
+
+		/**
+		 * MySQL/MariaDB's `MODIFY COLUMN` clause.
+		 * @param AstColumnDefinition $column
+		 * @return string
+		 */
+		private function modifyColumnClause(AstColumnDefinition $column): string {
+			return 'MODIFY COLUMN ' . $this->renderColumnDefinition($column);
 		}
 
 		/**
@@ -358,13 +481,18 @@
 				? []
 				: [$this->compileDropExistingPrimaryKey($tableName, $existingPrimaryKeyConstraintName)];
 
-			$statements[] = sprintf(
-				'ALTER TABLE %s ADD PRIMARY KEY (%s)',
-				$this->quotedTable($tableName),
-				$this->identifierQuoter->quoteIdentifierList($operation->getColumns())
-			);
+			$statements[] = sprintf('ALTER TABLE %s %s', $this->quotedTable($tableName), $this->addPrimaryKeyClause($operation));
 
 			return $statements;
+		}
+
+		/**
+		 * The `ADD PRIMARY KEY (...)` clause.
+		 * @param AstAlterSetPrimaryKey $operation
+		 * @return string
+		 */
+		private function addPrimaryKeyClause(AstAlterSetPrimaryKey $operation): string {
+			return 'ADD PRIMARY KEY (' . $this->identifierQuoter->quoteIdentifierList($operation->getColumns()) . ')';
 		}
 
 		/**
@@ -383,12 +511,22 @@
 		 */
 		private function compileDropPrimaryKey(string $tableName, array $existingPrimaryKeyColumns, ?string $existingPrimaryKeyConstraintName): array {
 			$this->assertPrimaryKeyChangesSupported($tableName);
-
-			if ($existingPrimaryKeyColumns === []) {
-				throw new QuelException("Cannot drop primary key on '{$tableName}': table has no primary key", 'alter_error');
-			}
+			$this->assertHasPrimaryKey($tableName, $existingPrimaryKeyColumns !== []);
 
 			return [$this->compileDropExistingPrimaryKey($tableName, $existingPrimaryKeyConstraintName)];
+		}
+
+		/**
+		 * Rejects dropping a primary key the table does not have.
+		 * @param string $tableName
+		 * @param bool $hasPrimaryKey
+		 * @return void
+		 * @throws QuelException
+		 */
+		private function assertHasPrimaryKey(string $tableName, bool $hasPrimaryKey): void {
+			if (!$hasPrimaryKey) {
+				throw new QuelException("Cannot drop primary key on '{$tableName}': table has no primary key", 'alter_error');
+			}
 		}
 
 		/**
