@@ -80,22 +80,28 @@
 					$this->resetRelationships($entity);
 				}
 				
+				// Relations are declared on the real class, which for a proxy is the entity it stands for
 				$entityClass = $this->entityStore->normalizeEntityClass($entity);
 				
+				// Load the relations one property at a time
 				foreach ($this->getRelationAnnotations($entityClass) as $property => $dependencies) {
 					foreach ($dependencies as $dependency) {
 						switch (true) {
+							// Owning side: the foreign key is on this entity
 							case $dependency instanceof ManyToOne:
 							case $dependency instanceof OneToOne:
 								$this->loadOwningRelation($entity, $property, $dependency);
 								break;
 							
-							default: // InverseOf — the only remaining annotation type
+							// Inverse side (InverseOf): the foreign key is on the related entity
+							default:
+								// Find out which of the four strategies applies
 								$relation = $dependency->getRelation();
 								$targetEntity = $this->entityStore->normalizeEntityClass($dependency->getTargetEntity());
 								$isJoined = $this->wasEntityRequested($entityClass, $targetEntity, $relation);
 								$isCollection = $this->isCollectionProperty($entityClass, $property);
 								
+								// A joined relation is filled from the query's own result. Any other is loaded when used
 								match (true) {
 									$isCollection && $isJoined => $this->loadInverseCollectionEager($entity, $entityClass, $property, $dependency, $entities, $index),
 									$isCollection => $this->loadInverseCollectionLazy($entity, $entityClass, $property, $dependency),
