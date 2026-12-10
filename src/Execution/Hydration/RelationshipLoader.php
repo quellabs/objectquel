@@ -76,6 +76,12 @@
 			$index = [];
 			
 			foreach ($entities as $entity) {
+				// EntityManager::refresh() discards the relations an entity already has
+				if ($this->unitOfWork->isRefreshing($entity)) {
+					$this->resetRelationships($entity);
+					continue;
+				}
+				
 				$entityClass = $this->entityStore->normalizeEntityClass($entity);
 				
 				foreach ($this->getRelationAnnotations($entityClass) as $property => $dependencies) {
@@ -115,7 +121,7 @@
 		 * @throws EntityResolutionException
 		 * @throws HydrationException
 		 */
-		public function resetRelationships(object $entity): void {
+		private function resetRelationships(object $entity): void {
 			$entityClass = $this->entityStore->normalizeEntityClass($entity);
 			
 			foreach ($this->getRelationAnnotations($entityClass) as $property => $dependencies) {
