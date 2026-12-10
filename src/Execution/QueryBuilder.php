@@ -38,18 +38,12 @@
 		 *                                  'ignoreSoftDelete' - suppresses the soft-delete filter,
 		 *                                  used by find() so PK lookups always return the entity
 		 *                                  regardless of its soft-delete state.
-		 *                                  'ignoreRelations' - retrieves the entity alone, without
-		 *                                  joining its eager relations.
 		 * @return string The complete query string.
 		 * @throws EntityResolutionException
 		 */
 		public function prepareQuery(string $entityType, array $primaryKeys, ?array $sortBy = null, array $flags = []): string {
 			// Collect all range definitions: 'main' plus any eagerly-joined relations.
-			if (in_array('ignoreRelations', $flags, true)) {
-				$relationRanges = ['main' => "range of main is {$entityType}"];
-			} else {
-				$relationRanges = $this->getRelationRanges($entityType);
-			}
+			$relationRanges = $this->getRelationRanges($entityType);
 			
 			// Each range definition occupies its own line in the query header.
 			$rangesImpl = implode("\n", $relationRanges);

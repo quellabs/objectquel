@@ -11,7 +11,6 @@
 	use Quellabs\ObjectQuel\Annotations\Orm\InverseOf;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRetrieve;
 	use Quellabs\ObjectQuel\Exception\HydrationException;
-	use Quellabs\ObjectQuel\Collections\Collection;
 	use Quellabs\ObjectQuel\Collections\EntityCollection;
 	use Quellabs\ObjectQuel\Metadata\EntityMetadataRecord;
 	use Quellabs\ObjectQuel\Metadata\RelationColumnMapping;
@@ -79,7 +78,6 @@
 				// EntityManager::refresh() discards the relations an entity already has
 				if ($this->unitOfWork->isRefreshing($entity)) {
 					$this->resetRelationships($entity);
-					continue;
 				}
 				
 				$entityClass = $this->entityStore->normalizeEntityClass($entity);
@@ -113,27 +111,25 @@
 		}
 		
 		/**
-		 * Replaces every relation of an already-loaded entity with a lazy one, so that
-		 * each is read again for the entity's current column values.
+		 * Discards the relations of an already-loaded entity, so that they are loaded
+		 * again for its current column values.
 		 * @param object $entity
 		 * @return void
-		 * @throws QuelException
 		 * @throws EntityResolutionException
 		 * @throws HydrationException
 		 */
 		private function resetRelationships(object $entity): void {
 			$entityClass = $this->entityStore->normalizeEntityClass($entity);
+			$newEntity = new $entityClass();
 			
 			foreach ($this->getRelationAnnotations($entityClass) as $property => $dependencies) {
 				foreach ($dependencies as $dependency) {
 					if (!$dependency instanceof InverseOf) {
+						// Follow the current foreign key
 						$this->createAndSetProxy($entity, $property, $dependency);
 					} elseif ($this->isCollectionProperty($entityClass, $property)) {
-						// The lazy loader leaves a collection that has members alone.
-						$this->propertyHandler->set($entity, $property, new Collection());
-						$this->loadInverseCollectionLazy($entity, $entityClass, $property, $dependency);
-					} else {
-						$this->loadInverseScalarLazy($entity, $entityClass, $property, $dependency);
+						// Start with the empty collection the constructor creates, which holds its sort order
+						$this->propertyHandler->set($entity, $property, $this->propertyHandler->get($newEntity, $property));
 					}
 				}
 			}

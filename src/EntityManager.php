@@ -196,7 +196,7 @@
 		
 		/**
 		 * Reloads a managed entity from the database, discarding its unflushed changes.
-		 * Its relations are reset too, and load again on first access.
+		 * Its relations are loaded again too: eager ones now, lazy ones on first access.
 		 * @param object $entity
 		 * @return void
 		 * @throws EntityNotFoundException If the entity's row no longer exists
@@ -211,7 +211,7 @@
 			
 			// Query its row. Like find(), this also matches a soft-deleted one
 			try {
-				$query = $this->queryBuilder->prepareQuery($entityType, $primaryKeys, null, ['ignoreSoftDelete', 'ignoreRelations']);
+				$query = $this->queryBuilder->prepareQuery($entityType, $primaryKeys, null, ['ignoreSoftDelete']);
 				$rows = $this->getAll($query, $primaryKeys);
 			} finally {
 				$this->unitOfWork->endRefresh();
