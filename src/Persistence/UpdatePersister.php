@@ -48,14 +48,14 @@
 
 		/**
 		 * UpdatePersister constructor
-		 * @param UnitOfWork $unitOfWork The UnitOfWork that will coordinate update operations
+		 * @param EntityManager $entityManager
 		 */
-		public function __construct(UnitOfWork $unitOfWork) {
-			$this->unitOfWork = $unitOfWork;
-			$this->entityStore = $unitOfWork->getEntityStore();
-			$this->propertyHandler = $unitOfWork->getPropertyHandler();
-			$this->entityManager = $unitOfWork->getEntityManager();
-			$this->valueHandler = $unitOfWork->getVersionValueHandler();
+		public function __construct(EntityManager $entityManager) {
+			$this->entityManager = $entityManager;
+			$this->unitOfWork = $entityManager->getUnitOfWork();
+			$this->entityStore = $entityManager->getEntityStore();
+			$this->propertyHandler = $this->unitOfWork->getPropertyHandler();
+			$this->valueHandler = $this->unitOfWork->getVersionValueHandler();
 		}
 
 		/**

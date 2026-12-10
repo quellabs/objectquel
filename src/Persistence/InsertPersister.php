@@ -12,7 +12,6 @@
 	use Quellabs\ObjectQuel\OrmException;
 	use Quellabs\ObjectQuel\PrimaryKeys\PrimaryKeyFactory;
 	use Quellabs\ObjectQuel\ReflectionManagement\PropertyHandler;
-	use Quellabs\ObjectQuel\UnitOfWork;
 
 	/**
 	 * Specialized persister class responsible for inserting new entities into the database
@@ -57,12 +56,13 @@
 
 		/**
 		 * InsertPersister constructor
-		 * @param UnitOfWork $unitOfWork The UnitOfWork that will coordinate insertion operations
+		 * @param EntityManager $entityManager
 		 * @param PrimaryKeyFactory|null $factory Factory for creating primary keys
 		 */
-		public function __construct(UnitOfWork $unitOfWork, ?PrimaryKeyFactory $factory = null) {
-			$this->entityManager = $unitOfWork->getEntityManager();
-			$this->entityStore = $unitOfWork->getEntityStore();
+		public function __construct(EntityManager $entityManager, ?PrimaryKeyFactory $factory = null) {
+			$unitOfWork = $entityManager->getUnitOfWork();
+			$this->entityManager = $entityManager;
+			$this->entityStore = $entityManager->getEntityStore();
 			$this->propertyHandler = $unitOfWork->getPropertyHandler();
 			$this->valueHandler = $unitOfWork->getVersionValueHandler();
 			$this->primaryKeyFactory = $factory ?? new PrimaryKeyFactory();
