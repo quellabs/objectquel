@@ -66,9 +66,7 @@
 		public Signal $signalPostPersist;
 		public Signal $signalPreUpdate;
 		public Signal $signalPostUpdate;
-		/** Emitted as (object $entity, DeleteType $deleteType) — see the Deleted case in flush(). */
 		public Signal $signalPreDelete;
-		/** Emitted as (object $entity, DeleteType $deleteType) — see the Deleted case in flush(). */
 		public Signal $signalPostDelete;
 		
 		/**
