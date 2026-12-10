@@ -19,7 +19,7 @@
 		/**
 		 * Extracts all values from the entity that are marked as Column.
 		 * @param object $entity The entity from which the values must be extracted.
-		 * @return array<string, mixed> An array with property names as keys and their values.
+		 * @return array<string, mixed> An array with column names as keys and their values.
 		 * @throws EntityResolutionException
 		 */
 		public function serialize(object $entity): array {
@@ -36,7 +36,7 @@
 		/**
 		 * Injects the given values into the entity.
 		 * @param object $entity The entity into which the values must be injected.
-		 * @param array<string, mixed> $values The values to be injected, with property names as keys.
+		 * @param array<string, mixed> $values The values to be injected, with column names as keys.
 		 * @return void
 		 * @throws EntityResolutionException
 		 */
@@ -44,29 +44,15 @@
 			// Retrieve the entity's metadata
 			$metadata = $this->entityStore->getMetadata($entity);
 			
-			// Step 1: Create a temporary array with column names as both key and value
-			// This is necessary because array_intersect_key() works with array keys
-			$tempColumnMap = array_combine(
-				array_values($metadata->columnMap),
-				array_values($metadata->columnMap)
-			);
+			// The parent expects property names; a column without a value is left alone
+			$propertyValues = [];
 			
-			// Step 2: Filter the keys that exist in both $columnMap and $values
-			// array_intersect_key() keeps only the keys from $tempColumnMap that also exist in $values
-			$filteredKeys = array_intersect_key($tempColumnMap, $values);
+			foreach ($metadata->columnMap as $property => $column) {
+				if (array_key_exists($column, $values)) {
+					$propertyValues[$property] = $values[$column];
+				}
+			}
 			
-			// Step 3: Create the final result array
-			// The keys of $filteredKeys are now the property names we want to use
-			// We map each key to its corresponding value in $values
-			$result = array_combine(
-				array_keys($filteredKeys),
-				array_map(
-					fn($key) => $values[$key],
-					array_keys($filteredKeys)
-				)
-			);
-			
-			// Use the parent method to deserialize with the filtered and transformed data
-			parent::deserialize($entity, $result);
+			parent::deserialize($entity, $propertyValues);
 		}
 	}
