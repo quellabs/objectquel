@@ -56,7 +56,7 @@ ObjectQuel supports regex and wildcard predicates, full-text search, existence c
 
 ## Writes, DDL, and EQUEL
 
-Use `append`, `replace`, and `delete` for set-based writes through `executeQuery()`. These bypass the Unit of Work; use `persist()` and `flush()` when you need entity lifecycle behavior. See the [write statements](https://objectquel.com/docs?section=language-append).
+Use `append`, `replace`, and `delete` for set-based writes through `executeQuery()`. These bypass the Unit of Work; use `persist()` and `flush()` when you need entity lifecycle behavior. An entity that is already loaded keeps its old values after such a write: call `refresh($entity)` to reload it, or `clear()` to detach every entity. Both discard unflushed changes. See the [write statements](https://objectquel.com/docs?section=language-append).
 
 Schema statements include `create`, `alter`, `destroy`, and index operations. Use [DDL queries](https://objectquel.com/docs?section=language-create-destroy) for ad hoc schema work and migrations for maintained schemas.
 

@@ -27,9 +27,12 @@
 	use Quellabs\ObjectQuel\Capabilities\PlatformCapabilities;
 	use Quellabs\ObjectQuel\Collections\EntityCollection;
 	use Quellabs\ObjectQuel\DatabaseAdapter\DatabaseAdapter;
+	use Quellabs\ObjectQuel\Exception\EntityNotFoundException;
 	use Quellabs\ObjectQuel\Exception\EntityResolutionException;
+	use Quellabs\ObjectQuel\Execution\Hydration\RelationshipLoader;
 	use Quellabs\ObjectQuel\Metadata\EntityMetadataRecord;
 	use Quellabs\ObjectQuel\Metadata\RelationColumnMapping;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRetrieve;
 	use Quellabs\ObjectQuel\Persistence\DeletePersister;
 	use Quellabs\ObjectQuel\Persistence\DeleteType;
 	use Quellabs\ObjectQuel\Persistence\InsertPersister;
@@ -38,6 +41,7 @@
 	use Quellabs\ObjectQuel\PrimaryKeys\PrimaryKeyFactory;
 	use Quellabs\ObjectQuel\ProxyGenerator\ProxyInterface;
 	use Quellabs\ObjectQuel\ReflectionManagement\PropertyHandler;
+	use Quellabs\ObjectQuel\Serialization\Serializers\Serializer;
 	use Quellabs\ObjectQuel\Serialization\Serializers\SQLSerializer;
 	use Quellabs\SignalHub\Signal;
 	use Quellabs\SignalHub\SignalHub;
@@ -484,6 +488,89 @@
 			// If the entity was previously scheduled for deletion, remove it from that list
 			// This prevents it from being included in the next DELETE operation
 			unset($this->entityRemovalList[$entity]);
+		}
+		
+		/**
+		 * Reloads a managed entity from the database, discarding its unflushed changes.
+		 * @param object $entity
+		 * @return void
+		 * @throws EntityNotFoundException If the entity's row no longer exists
+		 * @throws EntityResolutionException
+		 * @throws OrmException If the entity is not managed, not yet inserted, or scheduled for removal
+		 * @throws QuelException
+		 */
+		public function refresh(object $entity): void {
+			$metadata = $this->entityStore->getMetadata($entity);
+			
+			// An unloaded proxy has nothing to discard: find() loads it in place.
+			if ($entity instanceof ProxyInterface && !$entity->isInitialized() && $this->isInIdentityMap($entity)) {
+				$primaryKey = array_filter($this->getIdentifiers($entity), static fn(mixed $value): bool => is_int($value) || is_string($value));
+				$this->entityManager->findOrFail($metadata->className, $primaryKey);
+				return;
+			}
+			
+			$snapshot = $this->getEntitySnapshot($entity);
+			
+			if ($snapshot === null || !in_array($this->getEntityState($entity), [DirtyState::None, DirtyState::Dirty], true)) {
+				throw new OrmException("Cannot refresh {$metadata->className}: it is not managed, not yet inserted, or scheduled for removal.");
+			}
+			
+			$values = $this->fetchColumnValues($metadata, $snapshot);
+			
+			// Hydrate the same way a query does, so setters run and nulls are normalized.
+			(new Serializer($this->entityStore))->deserialize($entity, $values);
+			
+			/** @var array<string, mixed> $serialized */
+			$serialized = $this->getSerializer()->serialize($entity);
+			$this->entitySnapshots[$entity] = $serialized;
+			
+			(new RelationshipLoader($this->entityManager, new AstRetrieve([], [], false)))->resetRelationships($entity);
+		}
+		
+		/**
+		 * Reads an entity's stored column values, ready for deserialization.
+		 * @param EntityMetadataRecord $metadata
+		 * @param array<string, mixed> $snapshot The entity's snapshot, which identifies its row
+		 * @return array<string, mixed> Property name => value
+		 * @throws EntityNotFoundException If the row no longer exists
+		 * @throws QuelException
+		 */
+		private function fetchColumnValues(EntityMetadataRecord $metadata, array $snapshot): array {
+			$projection = array_map(static fn(string $property): string => "main.{$property}", array_keys($metadata->columnMap));
+			$conditions = [];
+			$parameters = [];
+			
+			foreach ($metadata->identifierKeys as $index => $property) {
+				$conditions[] = "main.{$property} = :pk{$index}";
+				$parameters["pk{$index}"] = $snapshot[$metadata->getColumnNameOrFail($property)];
+			}
+			
+			// Like find(), also matches a soft-deleted row.
+			$rows = $this->entityManager->getAll(
+				"@ignoreSoftDelete true\nrange of main is {$metadata->className}\n" .
+				"retrieve (" . implode(', ', $projection) . ") where " . implode(' and ', $conditions),
+				$parameters
+			);
+			
+			if ($rows === []) {
+				throw new EntityNotFoundException("Cannot refresh {$metadata->className}: its row no longer exists.");
+			}
+			
+			$values = [];
+			
+			foreach (array_keys($metadata->columnMap) as $property) {
+				$value = $rows[0]["main.{$property}"];
+				$annotation = $metadata->getColumnAnnotation($property);
+				
+				// Queries return normalized values, while deserialization expects database values.
+				if ($value !== null && $annotation !== null) {
+					$value = $this->serializer->denormalizeValue($annotation, $value);
+				}
+				
+				$values[$property] = $value;
+			}
+			
+			return $values;
 		}
 		
 		/**

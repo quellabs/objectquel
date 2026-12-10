@@ -11,6 +11,7 @@
 	use Quellabs\ObjectQuel\Annotations\Orm\InverseOf;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRetrieve;
 	use Quellabs\ObjectQuel\Exception\HydrationException;
+	use Quellabs\ObjectQuel\Collections\Collection;
 	use Quellabs\ObjectQuel\Collections\EntityCollection;
 	use Quellabs\ObjectQuel\Metadata\EntityMetadataRecord;
 	use Quellabs\ObjectQuel\Metadata\RelationColumnMapping;
@@ -100,6 +101,33 @@
 								
 								break;
 						}
+					}
+				}
+			}
+		}
+		
+		/**
+		 * Replaces every relation of an already-loaded entity with a lazy one, so that
+		 * each is read again for the entity's current column values.
+		 * @param object $entity
+		 * @return void
+		 * @throws QuelException
+		 * @throws EntityResolutionException
+		 * @throws HydrationException
+		 */
+		public function resetRelationships(object $entity): void {
+			$entityClass = $this->entityStore->normalizeEntityClass($entity);
+			
+			foreach ($this->getRelationAnnotations($entityClass) as $property => $dependencies) {
+				foreach ($dependencies as $dependency) {
+					if (!$dependency instanceof InverseOf) {
+						$this->createAndSetProxy($entity, $property, $dependency);
+					} elseif ($this->isCollectionProperty($entityClass, $property)) {
+						// The lazy loader leaves a collection that has members alone.
+						$this->propertyHandler->set($entity, $property, new Collection());
+						$this->loadInverseCollectionLazy($entity, $entityClass, $property, $dependency);
+					} else {
+						$this->loadInverseScalarLazy($entity, $entityClass, $property, $dependency);
 					}
 				}
 			}
@@ -295,8 +323,20 @@
 
 			// Build the PK-based initializer: seeds this proxy's PK then lets find() hydrate it
 			$entityManager = $this->entityManager;
-			$initializer = function () use ($entityManager, $targetEntityName, $foreignKey): void {
-				$entityManager->find($targetEntityName, $foreignKey);
+			$serializer = $this->unitOfWork->getSerializer();
+			$initializer = static function (ProxyInterface $proxy) use ($entityManager, $serializer, $targetEntityName, $foreignKey): void {
+				if ($proxy->isInitialized()) {
+					return;
+				}
+
+				$result = $entityManager->find($targetEntityName, $foreignKey);
+
+				// A proxy that is no longer managed (see EntityManager::clear()) is not
+				// loaded in place, so it gets a copy of the found entity's values.
+				if ($result !== null && $result !== $proxy) {
+					$proxy->setInitialized();
+					$serializer->deserialize($proxy, $serializer->serialize($result));
+				}
 			};
 
 			// Instantiate the proxy with the explicit initializer

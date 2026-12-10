@@ -181,6 +181,28 @@
 		}
 		
 		/**
+		 * Detaches every entity and discards all unflushed changes.
+		 * @return void
+		 */
+		public function clear(): void {
+			$this->unitOfWork->clear();
+		}
+		
+		/**
+		 * Reloads a managed entity from the database, discarding its unflushed changes.
+		 * Its relations are reset too, and load again on first access.
+		 * @param object $entity
+		 * @return void
+		 * @throws EntityNotFoundException If the entity's row no longer exists
+		 * @throws EntityResolutionException
+		 * @throws OrmException If the entity is not managed, not yet inserted, or scheduled for removal
+		 * @throws QuelException
+		 */
+		public function refresh(object $entity): void {
+			$this->unitOfWork->refresh($entity);
+		}
+		
+		/**
 		 * Execute an ObjectQuel statement — `retrieve`, DDL, or a write verb
 		 * (`append`/`replace`/`delete`) alike; all go through this one entry
 		 * point. A write verb bypasses the identity map and change tracking
