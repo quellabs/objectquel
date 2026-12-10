@@ -45,9 +45,9 @@ $results = $entityManager->executeQuery('
 
 ObjectQuel supports regex and wildcard predicates, full-text search, existence checks, and queries that join mapped entities with JSON sources. It can split a query across database and PHP stages when needed. See the [query language guide](https://objectquel.com/docs) for examples and syntax.
 
-In `=` and `<>` comparisons, a string can contain the wildcards `*` and `?` and character classes such as `[abc]` or `[0-9]`. To match a literal `[`, escape it with a backslash: write `p.title = '\[draft] Intro'`, not `p.title = '[draft] Intro'`. The escapes `\*`, `\?`, `\[`, `\]` and `\-` produce the character itself in every string literal. On MySQL, character classes require 8.0 or later and are not supported on binary or blob columns.
+In `=` and `<>` comparisons, a string can contain the wildcards `*` and `?` and character classes such as `[abc]` or `[0-9]`. To match a literal `[`, escape it with a backslash: write `p.title = '\[draft] Intro'`, not `p.title = '[draft] Intro'`. The escapes `\*`, `\?`, `\[`, `\]` and `\-` produce the character itself in every string literal. On MySQL, character classes require 8.0 or later. They are not supported on binary or blob columns in MySQL or PostgreSQL.
 
-Case sensitivity of string comparisons depends on where they run. In the database, it follows the engine and the column's collation. In PHP, which handles JSON sources and conditions that combine database and JSON ranges, wildcard patterns ignore case and exact string comparisons are case-sensitive.
+Case sensitivity of string comparisons depends on where they run. In the database, it follows the engine and the column's collation. On MySQL and MariaDB, patterns with character classes are always accent-sensitive, even when the collation is not: `'Rene*'` can match `René1`, but `'Rene[0-9]'` does not. In PHP, which handles JSON sources and conditions that combine database and JSON ranges, wildcard patterns ignore case and exact string comparisons are case-sensitive.
 
 ## Writes, DDL, and EQUEL
 

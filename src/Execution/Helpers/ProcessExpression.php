@@ -1023,7 +1023,7 @@
 		 * @param AstInterface $left The tested operand
 		 * @param string $leftResult Already-generated SQL for the tested operand
 		 * @return string Parenthesized SQL condition
-		 * @throws \RuntimeException On MySQL before 8.0, or on MySQL for a binary or blob column
+		 * @throws \RuntimeException On MySQL before 8.0, or on MySQL or PostgreSQL for a binary or blob column
 		 */
 		private function buildClassRegexMatch(AstString $pattern, AstInterface $left, string $leftResult): string {
 			// MySQL before 8.0 has only the byte-wise Henry Spencer REGEXP, which rejects (?s) and \z and reads \ inside a class literally
@@ -1034,11 +1034,14 @@
 				);
 			}
 
-			// MySQL's regex functions reject binary strings (ER_CHARACTER_SET_MISMATCH from 8.0.22)
-			if ($this->platform->getDatabaseType() === 'mysql' && $this->isBinaryColumn($left)) {
+			// MySQL's regex functions reject binary strings (ER_CHARACTER_SET_MISMATCH from 8.0.22); PostgreSQL has no ~ operator for bytea
+			$binaryRejectingEngines = ['mysql' => 'MySQL', 'pgsql' => 'PostgreSQL'];
+			$engineName = $binaryRejectingEngines[$this->platform->getDatabaseType()] ?? null;
+
+			if ($engineName !== null && $this->isBinaryColumn($left)) {
 				throw new \RuntimeException(
-					"Character classes in string patterns are not supported on MySQL binary or blob columns, " .
-					"because MySQL's regular expression functions reject binary strings; " .
+					"Character classes in string patterns are not supported on {$engineName} binary or blob columns, " .
+					"because {$engineName}'s regular expression matching rejects binary strings; " .
 					'escape a literal [ or ] with a backslash.'
 				);
 			}

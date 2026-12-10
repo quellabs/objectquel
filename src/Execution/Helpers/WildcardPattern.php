@@ -82,6 +82,20 @@
 		}
 
 		/**
+		 * Builds a regex body for byte-wise matching (no u modifier), where a multibyte class member is a byte sequence.
+		 * @param AstString $string String literal pattern
+		 * @return string
+		 */
+		public static function toByteRegexBody(AstString $string): string {
+			return self::translate(
+				$string,
+				['*' => '.*', '?' => '.'],
+				fn(string $byte): string => self::escape($byte, self::REGEX_SPECIAL_CHARS),
+				fn(CharacterClass $class): string => self::byteAlternation($class->getCharacters())
+			);
+		}
+
+		/**
 		 * Walks the value, translating wildcards, classes and literal bytes with the given mappings.
 		 * @param AstString $string String literal pattern
 		 * @param array<string, string> $wildcardMap Replacement for each wildcard character
@@ -146,6 +160,17 @@
 			}
 
 			return '[' . $members . ']';
+		}
+
+		/**
+		 * Builds a (?:a|b) group from the class members.
+		 * @param list<string> $characters Members of the class
+		 * @return string
+		 */
+		private static function byteAlternation(array $characters): string {
+			$members = array_map(fn(string $character): string => self::escape($character, self::REGEX_SPECIAL_CHARS), $characters);
+
+			return '(?:' . implode('|', $members) . ')';
 		}
 
 		/**
