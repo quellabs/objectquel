@@ -31,6 +31,8 @@
 	use Quellabs\ObjectQuel\ProxyGenerator\ProxyInterface;
 	use Quellabs\ObjectQuel\Execution\QueryBuilder;
 	use Quellabs\ObjectQuel\Execution\QueryExecutor;
+	use Quellabs\ObjectQuel\Persistence\CascadeHandler;
+	use Quellabs\ObjectQuel\Persistence\EntityPersister;
 	use Quellabs\ObjectQuel\Planner\QueryPlan\QueryPlan;
 	use Quellabs\ObjectQuel\ReflectionManagement\PropertyHandler;
 	use Quellabs\ObjectQuel\Validation\EntityToValidation;
@@ -69,6 +71,8 @@
 		protected QueryBuilder $queryBuilder;
 		protected PropertyHandler $propertyHandler;
 		protected QueryExecutor $queryExecutor;
+		protected EntityPersister $entityPersister;
+		protected CascadeHandler $cascadeHandler;
 		
 		/**
 		 * EntityManager constructor
@@ -81,9 +85,11 @@
 			$this->signalHub = new SignalHub();
 			$this->connection = new DatabaseAdapter($connection);
 			$this->entityStore = new EntityStore($configuration);
-			$this->unitOfWork = new UnitOfWork($this);
+			$this->unitOfWork = new UnitOfWork($this->signalHub, $this->connection, $this->entityStore);
 			$this->queryBuilder = new QueryBuilder($this->entityStore);
 			$this->queryExecutor = new QueryExecutor($this);
+			$this->entityPersister = new EntityPersister($this);
+			$this->cascadeHandler = new CascadeHandler($this);
 			$this->propertyHandler = new PropertyHandler();
 			
 			// Instantiate the slow query log writer if a log path is configured
@@ -167,7 +173,7 @@
 		 * @throws OrmException
 		 */
 		public function flush(object|array|null $entity = null): void {
-			$this->unitOfWork->commit($entity);
+			$this->unitOfWork->commit($this->entityPersister, $entity);
 		}
 		
 		/**
@@ -178,6 +184,43 @@
 		 */
 		public function detach(object $entity): void {
 			$this->unitOfWork->detach($entity);
+		}
+		
+		/**
+		 * Detaches every entity and discards all unflushed changes.
+		 * @return void
+		 */
+		public function clear(): void {
+			$this->unitOfWork->clear();
+		}
+		
+		/**
+		 * Reloads a managed entity from the database, discarding its unflushed changes.
+		 * Its relations are loaded again too: eager ones now, lazy ones on first access.
+		 * @param object $entity
+		 * @return void
+		 * @throws EntityNotFoundException If the entity's row no longer exists
+		 * @throws EntityResolutionException
+		 * @throws OrmException If the entity is not managed, not yet inserted, or scheduled for removal
+		 * @throws QuelException
+		 */
+		public function refresh(object $entity): void {
+			// Mark the entity, so the hydrator overwrites it
+			$entityType = $this->entityStore->normalizeEntityClass($entity);
+			$primaryKeys = $this->unitOfWork->beginRefresh($entity);
+			
+			// Query its row. Like find(), this also matches a soft-deleted one
+			try {
+				$query = $this->queryBuilder->prepareQuery($entityType, $primaryKeys, null, ['ignoreSoftDelete']);
+				$rows = $this->getAll($query, $primaryKeys);
+			} finally {
+				$this->unitOfWork->endRefresh();
+			}
+			
+			// No result means the row was deleted
+			if ($rows === []) {
+				throw new EntityNotFoundException("Cannot refresh {$entityType}: its row no longer exists.");
+			}
 		}
 		
 		/**
@@ -455,7 +498,7 @@
 		 * @throws EntityResolutionException
 		 */
 		public function remove(object $entity, bool $hardDelete = false): void {
-			$this->unitOfWork->scheduleForDelete($entity, $hardDelete);
+			$this->cascadeHandler->remove($entity, $hardDelete);
 		}
 
 		/**
@@ -466,7 +509,7 @@
 		 * @throws OrmException If $entity has no soft-delete column
 		 */
 		public function restore(object $entity): void {
-			$this->unitOfWork->restore($entity);
+			$this->cascadeHandler->restore($entity);
 		}
 
 		/**

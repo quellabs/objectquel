@@ -22,6 +22,7 @@
 	
 	use Quellabs\AnnotationReader\AnnotationInterface;
 	use Quellabs\AnnotationReader\Collection\AnnotationCollection;
+	use Quellabs\ObjectQuel\Annotations\Orm\Cascade;
 	use Quellabs\ObjectQuel\Annotations\Orm\Column;
 	use Quellabs\ObjectQuel\Annotations\Orm\ForeignKey;
 	use Quellabs\ObjectQuel\Annotations\Orm\ForeignKeyAction;
@@ -400,6 +401,21 @@
 			return $this->columnAnnotations[$property] ?? null;
 		}
 
+		/**
+		 * Returns the Cascade annotation of a property, or null if it has none.
+		 * @param string $property
+		 * @return Cascade|null
+		 */
+		public function getCascade(string $property): ?Cascade {
+			foreach ($this->getAnnotations()[$property] ?? [] as $annotation) {
+				if ($annotation instanceof Cascade) {
+					return $annotation;
+				}
+			}
+			
+			return null;
+		}
+		
 		/**
 		 * Checks if a property is part of the entity's primary key.
 		 * @param string $property The property name to check

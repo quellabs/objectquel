@@ -21,21 +21,15 @@
 	namespace Quellabs\ObjectQuel;
 	
 	use Quellabs\ObjectQuel\Annotations\Orm\Cascade;
-	use Quellabs\ObjectQuel\Exception\QuelException;
 	use Quellabs\ObjectQuel\Annotations\Orm\ManyToOne;
 	use Quellabs\ObjectQuel\Annotations\Orm\OneToOne;
 	use Quellabs\ObjectQuel\Capabilities\PlatformCapabilities;
 	use Quellabs\ObjectQuel\Collections\EntityCollection;
 	use Quellabs\ObjectQuel\DatabaseAdapter\DatabaseAdapter;
 	use Quellabs\ObjectQuel\Exception\EntityResolutionException;
-	use Quellabs\ObjectQuel\Metadata\EntityMetadataRecord;
-	use Quellabs\ObjectQuel\Metadata\RelationColumnMapping;
-	use Quellabs\ObjectQuel\Persistence\DeletePersister;
 	use Quellabs\ObjectQuel\Persistence\DeleteType;
-	use Quellabs\ObjectQuel\Persistence\InsertPersister;
-	use Quellabs\ObjectQuel\Persistence\UpdatePersister;
+	use Quellabs\ObjectQuel\Persistence\EntityPersister;
 	use Quellabs\ObjectQuel\Persistence\VersionValueHandler;
-	use Quellabs\ObjectQuel\PrimaryKeys\PrimaryKeyFactory;
 	use Quellabs\ObjectQuel\ProxyGenerator\ProxyInterface;
 	use Quellabs\ObjectQuel\ReflectionManagement\PropertyHandler;
 	use Quellabs\ObjectQuel\Serialization\Serializers\SQLSerializer;
@@ -45,16 +39,12 @@
 	class UnitOfWork {
 		
 		protected SignalHub $signalHub;
-		protected EntityManager $entityManager;
 		protected EntityStore $entityStore;
 		protected PropertyHandler $propertyHandler;
 		protected SQLSerializer $serializer;
 		protected DatabaseAdapter $connection;
 		protected PlatformCapabilities $platformCapabilities;
 		protected EntityLifecycleManager $lifecycleManager;
-		protected InsertPersister $insertPersister;
-		protected UpdatePersister $updatePersister;
-		protected DeletePersister $deletePersister;
 		protected VersionValueHandler $versionValueHandler;
 		
 		/** @var array<string, array<string, object>> */
@@ -69,27 +59,29 @@
 		/** @var \WeakMap<object, bool> Value is the $hardDelete flag passed to scheduleForDelete(). */
 		protected \WeakMap $entityRemovalList;
 		
+		/** @var object|null The entity being refreshed */
+		protected ?object $refreshingEntity = null;
+		
 		public Signal $signalPrePersist;
 		public Signal $signalPostPersist;
 		public Signal $signalPreUpdate;
 		public Signal $signalPostUpdate;
-		/** Emitted as (object $entity, DeleteType $deleteType) — see the Deleted case in flush(). */
 		public Signal $signalPreDelete;
-		/** Emitted as (object $entity, DeleteType $deleteType) — see the Deleted case in flush(). */
 		public Signal $signalPostDelete;
 		
 		/**
 		 * UnitOfWork constructor.
-		 * @param EntityManager $entityManager
+		 * @param SignalHub $signalHub Hub that carries the orm.* lifecycle signals
+		 * @param DatabaseAdapter $connection
+		 * @param EntityStore $entityStore
 		 */
-		public function __construct(EntityManager $entityManager) {
-			$this->signalHub = $entityManager->getSignalHub();
-			$this->connection = $entityManager->getConnection();
+		public function __construct(SignalHub $signalHub, DatabaseAdapter $connection, EntityStore $entityStore) {
+			$this->signalHub = $signalHub;
+			$this->connection = $connection;
 			$this->platformCapabilities = new PlatformCapabilities($this->connection);
-			$this->entityManager = $entityManager;
-			$this->entityStore = $entityManager->getEntityStore();
+			$this->entityStore = $entityStore;
 			$this->propertyHandler = new PropertyHandler();
-			$this->serializer = new SQLSerializer($entityManager->getEntityStore());
+			$this->serializer = new SQLSerializer($entityStore);
 			$this->entitySnapshots = new \WeakMap();
 			$this->entityRemovalList = new \WeakMap();
 			
@@ -101,7 +93,7 @@
 			$this->signalPreDelete = new Signal('orm.preDelete');
 			$this->signalPostDelete = new Signal('orm.postDelete');
 			
-			// Register the signals on the owning EntityManager's hub
+			// Register the signals on the hub
 			$this->signalHub->registerSignal($this->signalPrePersist);
 			$this->signalHub->registerSignal($this->signalPostPersist);
 			$this->signalHub->registerSignal($this->signalPreUpdate);
@@ -112,12 +104,8 @@
 			// Create the EntityLifecycleManager instance
 			$this->lifecycleManager = new EntityLifecycleManager($this);
 			
-			// Instantiate persisters once for reuse across commits
-			$primaryKeyFactory = new PrimaryKeyFactory();
+			// Shared by the persisters and the write-verb executors
 			$this->versionValueHandler = new VersionValueHandler($this->connection, $this->entityStore, $this, $this->propertyHandler, $this->platformCapabilities);
-			$this->insertPersister = new InsertPersister($this, $primaryKeyFactory);
-			$this->updatePersister = new UpdatePersister($this);
-			$this->deletePersister = new DeletePersister($this);
 		}
 		
 		/**
@@ -126,14 +114,6 @@
 		 */
 		public function getPropertyHandler(): PropertyHandler {
 			return $this->propertyHandler;
-		}
-		
-		/**
-		 * Returns the entity manager object
-		 * @return EntityManager
-		 */
-		public function getEntityManager(): EntityManager {
-			return $this->entityManager;
 		}
 		
 		/**
@@ -268,9 +248,7 @@
 			
 			// Create a snapshot of the entity's current state by serializing it
 			// This baseline is used later to detect changes when flush() is called
-			/** @var array<string, mixed> $serialized */
-			$serialized = $this->getSerializer()->serialize($entity);
-			$this->entitySnapshots[$entity] = $serialized;
+			$this->takeSnapshot($entity);
 		}
 		
 		/**
@@ -322,11 +300,12 @@
 		 * This includes starting a transaction, performing the necessary operations (insert, update, delete)
 		 * based on the state of each entity, and committing the transaction. In case of an error,
 		 * the transaction is rolled back and the error is forwarded.
+		 * @param EntityPersister $persister Writes the entities to the database
 		 * @param object|array<int, object>|null $entity
 		 * @return void
 		 * @throws OrmException if an error occurs during the database process.
 		 */
-		public function commit(object|array|null $entity = null): void {
+		public function commit(EntityPersister $persister, object|array|null $entity = null): void {
 			// Whether beginTrans() below actually ran. rollbackTrans() throws if
 			// called without a matching beginTrans(), so the catch block must
 			// only call it when a transaction was really started.
@@ -376,7 +355,7 @@
 								$changed[] = $entity; // Add entity to the changed list
 								
 								$this->signalPrePersist->emit($entity);
-								$this->insertPersister->persist($entity); // Insert if the entity is new.
+								$persister->insert($entity); // Insert if the entity is new.
 								$this->signalPostPersist->emit($entity);
 								break;
 							
@@ -390,7 +369,7 @@
 								$changed[] = $entity; // Add entity to the changed list
 								
 								$this->signalPreUpdate->emit($entity);
-								$this->updatePersister->persist($entity); // Update if the entity has been modified.
+								$persister->update($entity); // Update if the entity has been modified.
 								$this->signalPostUpdate->emit($entity);
 								break;
 							
@@ -407,7 +386,7 @@
 								$deleteType = (!$hardDelete && $metadata->hasSoftDelete()) ? DeleteType::Soft : DeleteType::Hard;
 
 								$this->signalPreDelete->emit($entity, $deleteType);
-								$this->deletePersister->persist($entity, $hardDelete); // Delete if the entity is marked for deletion.
+								$persister->delete($entity, $hardDelete); // Delete if the entity is marked for deletion.
 								$this->signalPostDelete->emit($entity, $deleteType);
 								break;
 						}
@@ -487,27 +466,114 @@
 		}
 		
 		/**
-		 * Adds an entity to the removal list and handles cascading delete operations
-		 * @param object $entity The entity to schedule for deletion
-		 * @param bool $hardDelete When true, forces a real DELETE even if the entity is soft-deletable
+		 * Marks a managed entity as being refreshed, so the hydrator overwrites it.
+		 * @param object $entity
+		 * @return array<string, mixed> The primary key of the entity's row
+		 * @throws EntityResolutionException
+		 * @throws OrmException If the entity is not managed, not yet inserted, or scheduled for removal
+		 */
+		public function beginRefresh(object $entity): array {
+			$primaryKeys = $this->getStoredIdentifiers($entity);
+			
+			if ($primaryKeys === null) {
+				$className = $this->entityStore->normalizeEntityClass($entity);
+				throw new OrmException("Cannot refresh {$className}: it is not managed, not yet inserted, or scheduled for removal.");
+			}
+			
+			$this->refreshingEntity = $entity;
+			return $primaryKeys;
+		}
+		
+		/**
+		 * Ends the refresh started by beginRefresh().
+		 * @return void
+		 */
+		public function endRefresh(): void {
+			$this->refreshingEntity = null;
+		}
+		
+		/**
+		 * Returns the primary key of an entity's row, which the entity's own may no longer match.
+		 * @param object $entity
+		 * @return array<string, mixed>|null Null if the entity is not managed, not yet inserted, or scheduled for removal
+		 * @throws EntityResolutionException
+		 */
+		private function getStoredIdentifiers(object $entity): ?array {
+			// An unloaded proxy has no snapshot yet, only its primary key
+			if ($entity instanceof ProxyInterface && !$entity->isInitialized() && $this->isInIdentityMap($entity)) {
+				return $this->getIdentifiers($entity);
+			}
+			
+			// Only an entity that is tracked and stored in the database has a row
+			$snapshot = $this->getEntitySnapshot($entity);
+			
+			if ($snapshot === null || !in_array($this->getEntityState($entity), [DirtyState::None, DirtyState::Dirty], true)) {
+				return null;
+			}
+			
+			// Read the primary key from the snapshot
+			$metadata = $this->entityStore->getMetadata($entity);
+			$primaryKeys = [];
+			
+			foreach ($metadata->identifierKeys as $property) {
+				$primaryKeys[$property] = $snapshot[$metadata->getColumnNameOrFail($property)];
+			}
+			
+			return $primaryKeys;
+		}
+		
+		/**
+		 * Makes an entity's current column values the baseline for change detection.
+		 * @param object $entity
 		 * @return void
 		 * @throws EntityResolutionException
 		 */
-		public function scheduleForDelete(object $entity, bool $hardDelete = false): void {
-			// Skip if already scheduled for deletion to prevent duplicate processing
+		public function takeSnapshot(object $entity): void {
+			/** @var array<string, mixed> $serialized */
+			$serialized = $this->getSerializer()->serialize($entity);
+			$this->entitySnapshots[$entity] = $serialized;
+		}
+		
+		/**
+		 * Returns true if the given entity is being refreshed.
+		 * @param object $entity
+		 * @return bool
+		 */
+		public function isRefreshing(object $entity): bool {
+			return $this->refreshingEntity === $entity;
+		}
+		
+		/**
+		 * Adds an entity to the removal list
+		 * @param object $entity The entity to schedule for deletion
+		 * @param bool $hardDelete When true, forces a real DELETE even if the entity is soft-deletable
+		 * @return bool False if the entity was already scheduled
+		 */
+		public function scheduleForDelete(object $entity, bool $hardDelete = false): bool {
 			if ($this->isEntityScheduledForDeletion($entity)) {
-				return;
+				return false;
 			}
 
-			// Mark entity for deletion first (prevents infinite recursion with circular references)
 			$this->entityRemovalList[$entity] = $hardDelete;
-
-			// An entity with no soft-delete column always ends up really deleted.
-			$metadata = $this->entityStore->getMetadata($entity);
-			$effectiveHardDelete = $hardDelete || !$metadata->hasSoftDelete();
-
-			// Process dependent entities that should be cascade deleted
-			$this->executeCascadingDeletions($entity, $effectiveHardDelete);
+			return true;
+		}
+		
+		/**
+		 * Returns the managed entities of a class that are not in the database yet.
+		 * @param string $entityClass
+		 * @return array<int, object>
+		 * @throws EntityResolutionException
+		 */
+		public function getNewEntities(string $entityClass): array {
+			$result = [];
+			
+			foreach ($this->entitiesByClass[$this->entityStore->normalizeEntityClass($entityClass)] ?? [] as $entity) {
+				if ($this->getEntityState($entity) === DirtyState::New) {
+					$result[] = $entity;
+				}
+			}
+			
+			return $result;
 		}
 
 		/**
@@ -517,173 +583,6 @@
 		 */
 		private function isEntityScheduledForHardDelete(object $entity): bool {
 			return $this->entityRemovalList[$entity] ?? false;
-		}
-
-		/**
-		 * Reverts a soft delete on $entity and cascade-restores any currently
-		 * soft-deleted Cascade(remove) dependent, written on the next commit().
-		 * @param object $entity
-		 * @return void
-		 * @throws EntityResolutionException
-		 * @throws OrmException If $entity has no soft-delete column
-		 */
-		public function restore(object $entity): void {
-			$this->restoreEntityAndCascade($entity, []);
-		}
-
-		/**
-		 * @param object $entity
-		 * @param array<string, true> $visited Guards against infinite recursion via circular cascade references
-		 * @return void
-		 * @throws EntityResolutionException
-		 * @throws OrmException
-		 */
-		private function restoreEntityAndCascade(object $entity, array $visited): void {
-			$hash = spl_object_hash($entity);
-
-			if (isset($visited[$hash])) {
-				return;
-			}
-
-			$visited[$hash] = true;
-
-			$metadata = $this->entityStore->getMetadata($entity);
-
-			if (!$metadata->hasSoftDelete()) {
-				throw new OrmException(sprintf('%s has no @SoftDelete column to restore', $metadata->className));
-			}
-
-			$activeValue = $this->softDeleteActiveValue($metadata);
-
-			// Non-null here: hasSoftDelete() confirmed softDeleteProperty is set.
-			$softDeleteProperty = $metadata->softDeleteProperty ?? throw new \LogicException('restore() called on entity without @SoftDelete');
-
-			$this->propertyHandler->set($entity, $softDeleteProperty, $activeValue);
-
-			$this->executeCascadingRestores($entity, $visited);
-		}
-
-		/**
-		 * The "active" value for a recognised soft-delete column type (null/datetime, false/boolean).
-		 * @param EntityMetadataRecord $metadata
-		 * @return mixed
-		 * @throws OrmException If the column type isn't 'datetime' or 'boolean'
-		 */
-		private function softDeleteActiveValue(EntityMetadataRecord $metadata): mixed {
-			return match ($metadata->softDeleteColumnType) {
-				'datetime' => null,
-				'boolean'  => false,
-				default    => throw new OrmException(sprintf(
-					"%s's @SoftDelete column type '%s' is not supported",
-					$metadata->className,
-					$metadata->softDeleteColumnType
-				)),
-			};
-		}
-
-		/**
-		 * Walks the same Cascade(remove) relation graph as
-		 * executeCascadingDeletions(), restoring any dependent that is
-		 * currently soft-deleted.
-		 * @param object $entity The entity just restored
-		 * @param array<string, true> $visited
-		 * @return void
-		 * @throws EntityResolutionException|QuelException
-		 */
-		private function executeCascadingRestores(object $entity, array $visited): void {
-			$normalizedClass = $this->entityStore->normalizeEntityClass($entity);
-			$dependentEntityClasses = $this->entityStore->getDependentEntities($entity);
-
-			foreach ($dependentEntityClasses as $dependentEntityClass) {
-				$this->handleDependentEntityClassForRestore($dependentEntityClass, $normalizedClass, $entity, $visited);
-			}
-		}
-
-		/**
-		 * @param class-string $dependentEntityClass
-		 * @param string $normalizedClass
-		 * @param object $entity
-		 * @param array<string, true> $visited
-		 * @return void
-		 * @throws EntityResolutionException
-		 * @throws QuelException
-		 */
-		private function handleDependentEntityClassForRestore(string $dependentEntityClass, string $normalizedClass, object $entity, array $visited): void {
-			$metadata = $this->getEntityStore()->getMetadata($dependentEntityClass);
-
-			// Only a soft-deletable dependent can have anything to restore.
-			if (!$metadata->hasSoftDelete()) {
-				return;
-			}
-
-			$manyToOneDependencies = $metadata->getManyToOneDependencies();
-			$oneToOneDependencies = $metadata->getOneToOneDependencies();
-
-			foreach (array_merge($manyToOneDependencies, $oneToOneDependencies) as $property => $annotation) {
-				if ($this->entityStore->normalizeEntityClass($annotation->getTargetEntity()) !== $normalizedClass) {
-					continue;
-				}
-
-				$cascadeInfo = $this->getCascadeInfo($dependentEntityClass, $property);
-
-				if (!$cascadeInfo || !$this->shouldCascadeRemove($cascadeInfo)) {
-					continue;
-				}
-
-				$mapping = $metadata->getRelationColumnMapping($property);
-
-				if ($mapping === null) {
-					throw new \LogicException("No resolved column mapping for relation '{$property}' on '{$dependentEntityClass}'.");
-				}
-
-				$this->cascadeRestoreDependentObjects($dependentEntityClass, $mapping, $entity, $metadata, $visited);
-			}
-		}
-
-		/**
-		 * Finds every dependent row referencing $parentEntity and restores the ones currently soft-deleted.
-		 * @param class-string $dependentEntityClass
-		 * @param RelationColumnMapping $mapping
-		 * @param object $parentEntity
-		 * @param EntityMetadataRecord $dependentMetadata
-		 * @param array<string, true> $visited
-		 * @return void
-		 * @throws EntityResolutionException|QuelException
-		 */
-		private function cascadeRestoreDependentObjects(string $dependentEntityClass, RelationColumnMapping $mapping, object $parentEntity, EntityMetadataRecord $dependentMetadata, array $visited): void {
-			// Unrecognised column type — skip rather than break an unrelated restore().
-			if (!in_array($dependentMetadata->softDeleteColumnType, ['datetime', 'boolean'], true)) {
-				return;
-			}
-
-			// Build one criterion per relation pair, keyed by the dependent entity's own
-			// local (FK) property name. A parent whose identity isn't fully known (never
-			// persisted, or only partially resolved) has no rows in the database that could
-			// reference it — querying with an incomplete criteria set would risk matching
-			// unrelated rows, so this never issues a query in that case.
-			$criteria = [];
-
-			foreach ($mapping->pairs as $pair) {
-				$value = $this->propertyHandler->get($parentEntity, $pair->targetProperty);
-
-				if ($value === null) {
-					return;
-				}
-
-				$criteria[$pair->localProperty] = $value;
-			}
-
-			// ignoreSoftDelete: the rows being looked for are the ones marked deleted.
-			$dependentObjects = $this->entityManager->findBy($dependentEntityClass, $criteria, null, ignoreSoftDelete: true);
-
-			$softDeleteProperty = $dependentMetadata->softDeleteProperty ?? throw new \LogicException('cascadeRestoreDependentObjects called on entity without @SoftDelete');
-			$activeValue = $this->softDeleteActiveValue($dependentMetadata);
-
-			foreach ($dependentObjects as $dependentObject) {
-				if ($this->propertyHandler->get($dependentObject, $softDeleteProperty) !== $activeValue) {
-					$this->restoreEntityAndCascade($dependentObject, $visited);
-				}
-			}
 		}
 
 		/**
@@ -1019,9 +918,7 @@
 				
 				// Store the original data of the entity for later comparison
 				// This helps track changes in the entity over time
-				/** @var array<string, mixed> $serialized */
-				$serialized = $this->getSerializer()->serialize($entity);
-				$this->entitySnapshots[$entity] = $serialized;
+				$this->takeSnapshot($entity);
 			}
 			
 			// Remove deleted entities from tracking
@@ -1148,244 +1045,12 @@
 		}
 		
 		/**
-		 * Process cascading deletions for dependent entities.
-		 * When an entity is deleted, this method ensures that all dependent entities
-		 * with cascade delete configurations are also properly marked for deletion.
-		 * This maintains referential integrity in the database by removing child records
-		 * that would otherwise become orphaned.
-		 * @param object $entity The parent entity being deleted
-		 * @param bool $parentEffectiveHardDelete Whether $entity is actually being removed, or merely soft-deleted
-		 * @return void
-		 * @throws EntityResolutionException|QuelException
-		 */
-		private function executeCascadingDeletions(object $entity, bool $parentEffectiveHardDelete): void {
-			// Normalize the entity class name to ensure consistent format
-			// Normalization handles variations in namespace notation
-			$normalizedClass = $this->entityStore->normalizeEntityClass($entity);
-
-			// Retrieve all entity classes that depend on this entity
-			// These are entities that have relationships annotated with cascade="remove"
-			// or similar configurations that indicate cascading deletes
-			$dependentEntityClasses = $this->entityStore->getDependentEntities($entity);
-
-			// Process each dependent entity class to find and mark instances for deletion
-			foreach ($dependentEntityClasses as $dependentEntityClass) {
-				$this->handleDependentEntityClass($dependentEntityClass, $normalizedClass, $entity, $parentEffectiveHardDelete);
-			}
-		}
-
-		/**
-		 * Process a specific dependent entity class for cascading deletion.
-		 * This method examines relationships from the dependent entity to the parent,
-		 * checks for cascade configurations, and marks appropriate instances for deletion.
-		 * @param class-string $dependentEntityClass The fully qualified class name of the dependent entity type
-		 * @param string $normalizedClass The normalized class name of the parent entity being deleted
-		 * @param object $entity The parent entity object instance being deleted
-		 * @param bool $parentEffectiveHardDelete Whether the parent is actually being removed, or merely soft-deleted
-		 * @return void
-		 * @throws EntityResolutionException
-		 * @throws QuelException
-		 */
-		private function handleDependentEntityClass(string $dependentEntityClass, string $normalizedClass, object $entity, bool $parentEffectiveHardDelete): void {
-			// Fetch metadata for this entity
-			$metadata = $this->getEntityStore()->getMetadata($dependentEntityClass);
-			
-			// Retrieve all ManyToOne relationships defined in the dependent entity class
-			// These are relationships where the dependent entity has a foreign key to some parent
-			$manyToOneDependencies = $metadata->getManyToOneDependencies();
-			
-			// Retrieve all OneToOne relationships defined in the dependent entity class
-			// These are one-to-one associations between entities. Cascade-remove is
-			// driven purely by the Cascade annotation below, exactly like ManyToOne —
-			// 'referencedColumn' only affects bidirectional setter sync codegen, so
-			// filtering on it here would silently skip cascade-remove for a
-			// unidirectional OneToOne that explicitly declares Cascade(remove).
-			$oneToOneDependencies = $metadata->getOneToOneDependencies();
-
-			// Process both ManyToOne and OneToOne relationships together
-			foreach (array_merge($manyToOneDependencies, $oneToOneDependencies) as $property => $annotation) {
-				// Skip if this relationship doesn't point to our parent entity class
-				// This ensures we only process relationships relevant to the deleted entity
-				if ($this->entityStore->normalizeEntityClass($annotation->getTargetEntity()) !== $normalizedClass) {
-					continue;
-				}
-
-				// Get cascade configuration information for this relationship
-				// This tells us how changes to the parent should propagate to dependents
-				$cascadeInfo = $this->getCascadeInfo($dependentEntityClass, $property);
-
-				// Skip if no cascade configuration exists or if cascade remove isn't enabled
-				// Not all relationships should trigger cascading deletions
-				if (!$cascadeInfo || !$this->shouldCascadeRemove($cascadeInfo)) {
-					continue;
-				}
-
-				// Resolved column pairs for this relation — one pair for a singular FK,
-				// one pair per array position for a composite one.
-				$mapping = $metadata->getRelationColumnMapping($property);
-
-				if ($mapping === null) {
-					throw new \LogicException("No resolved column mapping for relation '{$property}' on '{$dependentEntityClass}'.");
-				}
-
-				// If we reach here, this relationship should trigger cascading deletion
-				// Find and mark for deletion all dependent objects that reference this parent
-				$this->cascadeDeleteDependentObjects(
-					$dependentEntityClass,             // The class of dependent objects to search for
-					$property,                         // The object-reference property, e.g. "customer"
-					$mapping,                           // Resolved local/target column pairs for this relation
-					$entity,                            // The parent entity being deleted
-					$parentEffectiveHardDelete
-				);
-			}
-		}
-
-		/**
-		 * Get cascade configuration for a property
-		 * @param string $entityClass Entity class name
-		 * @param string $property Property name
-		 * @return Cascade|null The cascade annotation if found, null otherwise
-		 * @throws EntityResolutionException
-		 */
-		private function getCascadeInfo(string $entityClass, string $property): ?Cascade {
-			// Retrieve all annotations for the specified entity class from the entity store
-			$metadata = $this->entityStore->getMetadata($entityClass);
-			$entityAnnotations = $metadata->getAnnotations();
-			
-			// Check if the specified property exists in the entity annotations
-			// If not, return null immediately since no cascade can exist
-			if (!isset($entityAnnotations[$property])) {
-				return null;
-			}
-			
-			// Filter annotations to find only those that are instances of the Cascade class
-			// This separates cascade annotations from other annotation types
-			$cascadeAnnotations = array_filter($entityAnnotations[$property], function ($a) {
-				return $a instanceof Cascade;
-			});
-			
-			// If no cascade annotations were found for this property, return null
-			if (empty($cascadeAnnotations)) {
-				return null;
-			}
-			
-			// Return the first cascade annotation found
-			// The reset() function returns the first element of an array without affecting the internal pointer
-			return reset($cascadeAnnotations);
-		}
-		
-		/**
-		 * Determines if cascading removal should be performed
-		 * @param Cascade $cascadeAnnotation The cascade annotation object
-		 * @return bool True if cascading removal should be performed
-		 */
-		private function shouldCascadeRemove(Cascade $cascadeAnnotation): bool {
-			return in_array('remove', $cascadeAnnotation->getOperations());
-		}
-		
-		/**
 		 * Determines if cascading persist should be performed
 		 * @param Cascade $cascadeAnnotation The cascade annotation object
 		 * @return bool True if cascading removal should be performed
 		 */
 		private function shouldCascadePersist(Cascade $cascadeAnnotation): bool {
 			return in_array('persist', $cascadeAnnotation->getOperations());
-		}
-		
-		/**
-		 * Find and schedule deletion of dependent objects
-		 * @param class-string $dependentEntityClass Class name of dependent entity
-		 * @param string $relationProperty Object-reference property holding the parent, e.g. "customer"
-		 * @param RelationColumnMapping $mapping Resolved local/target column pairs for this relation
-		 * @param object $parentEntity The parent entity object
-		 * @param bool $parentEffectiveHardDelete Whether the parent is actually being removed, or merely soft-deleted
-		 * @return void
-		 * @throws EntityResolutionException|Exception\QuelException
-		 */
-		private function cascadeDeleteDependentObjects(string $dependentEntityClass, string $relationProperty, RelationColumnMapping $mapping, object $parentEntity, bool $parentEffectiveHardDelete): void {
-			// Schedule any managed, not-yet-persisted dependents first. These
-			// can never be found by the DB-driven lookup below — they don't
-			// exist in the database yet — but without this they'd still get
-			// inserted afterward, pointing at a parent row that's about to
-			// be removed.
-			$this->cascadeDeleteUnpersistedDependents($dependentEntityClass, $relationProperty, $parentEntity, $parentEffectiveHardDelete);
-
-			// A dependent with no soft-delete column is left untouched while the
-			// parent is only soft-deleted; it must follow for real once the parent is.
-			$dependentMetadata = $this->entityStore->getMetadata($dependentEntityClass);
-
-			if (!$parentEffectiveHardDelete && !$dependentMetadata->hasSoftDelete()) {
-				return;
-			}
-
-			// Build one criterion per relation pair, keyed by the dependent entity's own
-			// local (FK) property name, reading each value straight off the parent object
-			// rather than through getIdentifiers() — covers a singular relation targeting
-			// a non-PK property too, not just the parent's own primary key.
-			//
-			// A parent that was never persisted, or whose identity is only partially
-			// resolved, has no complete row in the database that could match — querying
-			// with an incomplete criteria set would risk matching unrelated rows whose FK
-			// columns happen to be genuinely NULL rather than rows that actually reference
-			// this parent, so this never issues a query in that case.
-			$criteria = [];
-
-			foreach ($mapping->pairs as $pair) {
-				$value = $this->propertyHandler->get($parentEntity, $pair->targetProperty);
-
-				if ($value === null) {
-					return;
-				}
-
-				$criteria[$pair->localProperty] = $value;
-			}
-
-			// Query the entity manager to find all dependent objects
-			// that have a foreign key relationship to the parent entity
-			$dependentObjects = $this->entityManager->findBy($dependentEntityClass, $criteria);
-
-			// Iterate through each found dependent object and mark it for deletion
-			// This doesn't immediately delete the objects, but schedules them for deletion
-			// when the entity manager flushes changes to the database
-			foreach ($dependentObjects as $dependentObject) {
-				$this->scheduleForDelete($dependentObject, $parentEffectiveHardDelete);
-			}
-		}
-
-		/**
-		 * Schedules for deletion any managed, not-yet-persisted (New) instances
-		 * of $dependentEntityClass whose $relationProperty still holds a direct
-		 * reference to $parentEntity. Covers the gap the DB-driven lookup in
-		 * cascadeDeleteDependentObjects() can't: an entity that was persist()ed
-		 * in this same unit of work but never flushed has no row in the
-		 * database yet, so it would otherwise slip through cascade-remove and
-		 * get inserted afterward pointing at a parent that no longer exists.
-		 * @param class-string $dependentEntityClass Class name of dependent entity
-		 * @param string $relationProperty Object-reference property holding the parent, e.g. "customer"
-		 * @param object $parentEntity The parent entity object
-		 * @param bool $parentEffectiveHardDelete Whether the parent is actually being removed, or merely soft-deleted
-		 * @return void
-		 * @throws EntityResolutionException
-		 */
-		private function cascadeDeleteUnpersistedDependents(string $dependentEntityClass, string $relationProperty, object $parentEntity, bool $parentEffectiveHardDelete): void {
-			$normalizedClass = $this->entityStore->normalizeEntityClass($dependentEntityClass);
-
-			// See cascadeDeleteDependentObjects(): same soft-delete exemption applies here.
-			$dependentMetadata = $this->entityStore->getMetadata($dependentEntityClass);
-
-			if (!$parentEffectiveHardDelete && !$dependentMetadata->hasSoftDelete()) {
-				return;
-			}
-
-			foreach ($this->entitiesByClass[$normalizedClass] ?? [] as $candidate) {
-				if ($this->getEntityState($candidate) !== DirtyState::New) {
-					continue;
-				}
-
-				if ($this->propertyHandler->get($candidate, $relationProperty) === $parentEntity) {
-					$this->scheduleForDelete($candidate, $parentEffectiveHardDelete);
-				}
-			}
 		}
 		
 		/**
@@ -1451,7 +1116,7 @@
 			// Check each ManyToOne relationship defined in this entity
 			foreach ($metadata->getManyToOneDependencies() as $property => $annotation) {
 				// Retrieve cascade configuration from metadata for this property
-				$cascadeInfo = $this->getCascadeInfo(get_class($entity), $property);
+				$cascadeInfo = $this->entityStore->getMetadata($entity)->getCascade($property);
 
 				// Skip this relationship if cascade persist is not enabled
 				if (!$cascadeInfo || !$this->shouldCascadePersist($cascadeInfo)) {
@@ -1499,7 +1164,7 @@
 			// Check each InverseOf relationship defined in this entity
 			foreach ($metadata->getInverseOfDependencies() as $property => $annotation) {
 				// Retrieve cascade configuration from metadata for this property
-				$cascadeInfo = $this->getCascadeInfo(get_class($entity), $property);
+				$cascadeInfo = $this->entityStore->getMetadata($entity)->getCascade($property);
 				
 				// Skip this relationship if:
 				// 1. No cascade configuration exists for it, or
@@ -1563,7 +1228,7 @@
 			// All entries are owning-side by definition — non-owning sides are declared with @InverseOf.
 			foreach ($metadata->getOneToOneDependencies() as $property => $annotation) {
 				// Retrieve cascade configuration from metadata for this property
-				$cascadeInfo = $this->getCascadeInfo(get_class($entity), $property);
+				$cascadeInfo = $this->entityStore->getMetadata($entity)->getCascade($property);
 				
 				// Skip this relationship if cascade persist is not enabled
 				if (!$cascadeInfo || !$this->shouldCascadePersist($cascadeInfo)) {

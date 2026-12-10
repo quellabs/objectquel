@@ -385,6 +385,10 @@
 				// Populate it now that the real data is available.
 				if ($existingEntity instanceof ProxyInterface && !$existingEntity->isInitialized()) {
 					$this->initializeProxy($existingEntity, $filteredRow);
+				} elseif ($this->unitOfWork->isRefreshing($existingEntity)) {
+					// EntityManager::refresh() overwrites an entity that is already loaded
+					$this->serializer->deserialize($existingEntity, $filteredRow);
+					$this->unitOfWork->takeSnapshot($existingEntity);
 				}
 				
 				// Mark the entity as "existing" in the Unit of Work so it is tracked

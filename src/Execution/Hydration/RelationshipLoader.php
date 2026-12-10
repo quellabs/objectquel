@@ -75,22 +75,33 @@
 			$index = [];
 			
 			foreach ($entities as $entity) {
+				// EntityManager::refresh() discards the relations an entity already has
+				if ($this->unitOfWork->isRefreshing($entity)) {
+					$this->resetRelationships($entity);
+				}
+				
+				// Relations are declared on the real class, which for a proxy is the entity it stands for
 				$entityClass = $this->entityStore->normalizeEntityClass($entity);
 				
+				// Load the relations one property at a time
 				foreach ($this->getRelationAnnotations($entityClass) as $property => $dependencies) {
 					foreach ($dependencies as $dependency) {
 						switch (true) {
+							// Owning side: the foreign key is on this entity
 							case $dependency instanceof ManyToOne:
 							case $dependency instanceof OneToOne:
 								$this->loadOwningRelation($entity, $property, $dependency);
 								break;
 							
-							default: // InverseOf — the only remaining annotation type
+							// Inverse side (InverseOf): the foreign key is on the related entity
+							default:
+								// Find out which of the four strategies applies
 								$relation = $dependency->getRelation();
 								$targetEntity = $this->entityStore->normalizeEntityClass($dependency->getTargetEntity());
 								$isJoined = $this->wasEntityRequested($entityClass, $targetEntity, $relation);
 								$isCollection = $this->isCollectionProperty($entityClass, $property);
 								
+								// A joined relation is filled from the query's own result. Any other is loaded when used
 								match (true) {
 									$isCollection && $isJoined => $this->loadInverseCollectionEager($entity, $entityClass, $property, $dependency, $entities, $index),
 									$isCollection => $this->loadInverseCollectionLazy($entity, $entityClass, $property, $dependency),
@@ -100,6 +111,31 @@
 								
 								break;
 						}
+					}
+				}
+			}
+		}
+		
+		/**
+		 * Discards the relations of an already-loaded entity, so that they are loaded
+		 * again for its current column values.
+		 * @param object $entity
+		 * @return void
+		 * @throws EntityResolutionException
+		 * @throws HydrationException
+		 */
+		private function resetRelationships(object $entity): void {
+			$entityClass = $this->entityStore->normalizeEntityClass($entity);
+			$newEntity = new $entityClass();
+			
+			foreach ($this->getRelationAnnotations($entityClass) as $property => $dependencies) {
+				foreach ($dependencies as $dependency) {
+					if (!$dependency instanceof InverseOf) {
+						// Follow the current foreign key
+						$this->createAndSetProxy($entity, $property, $dependency);
+					} elseif ($this->isCollectionProperty($entityClass, $property)) {
+						// Start with the empty collection the constructor creates, which holds its sort order
+						$this->propertyHandler->set($entity, $property, $this->propertyHandler->get($newEntity, $property));
 					}
 				}
 			}
@@ -295,8 +331,20 @@
 
 			// Build the PK-based initializer: seeds this proxy's PK then lets find() hydrate it
 			$entityManager = $this->entityManager;
-			$initializer = function () use ($entityManager, $targetEntityName, $foreignKey): void {
-				$entityManager->find($targetEntityName, $foreignKey);
+			$serializer = $this->unitOfWork->getSerializer();
+			$initializer = static function (ProxyInterface $proxy) use ($entityManager, $serializer, $targetEntityName, $foreignKey): void {
+				if ($proxy->isInitialized()) {
+					return;
+				}
+
+				$result = $entityManager->find($targetEntityName, $foreignKey);
+
+				// A proxy that is no longer managed (see EntityManager::clear()) is not
+				// loaded in place, so it gets a copy of the found entity's values.
+				if ($result !== null && $result !== $proxy) {
+					$proxy->setInitialized();
+					$serializer->deserialize($proxy, $serializer->serialize($result));
+				}
 			};
 
 			// Instantiate the proxy with the explicit initializer

@@ -9,7 +9,6 @@
 	use Quellabs\ObjectQuel\Metadata\EntityMetadataRecord;
 	use Quellabs\ObjectQuel\OrmException;
 	use Quellabs\ObjectQuel\ReflectionManagement\PropertyHandler;
-	use Quellabs\ObjectQuel\UnitOfWork;
 
 	/**
 	 * Specialized persister class responsible for handling entity deletion operations
@@ -37,12 +36,12 @@
 		/**
 		 * DeletePersister constructor
 		 * Initializes all necessary components for entity deletion operations
-		 * @param UnitOfWork $unitOfWork The UnitOfWork that will coordinate deletion operations
+		 * @param EntityManager $entityManager
 		 */
-		public function __construct(UnitOfWork $unitOfWork) {
-			$this->entityStore = $unitOfWork->getEntityStore();
-			$this->propertyHandler = $unitOfWork->getPropertyHandler();
-			$this->entityManager = $unitOfWork->getEntityManager();
+		public function __construct(EntityManager $entityManager) {
+			$this->entityStore = $entityManager->getEntityStore();
+			$this->propertyHandler = $entityManager->getUnitOfWork()->getPropertyHandler();
+			$this->entityManager = $entityManager;
 		}
 
 		/**
