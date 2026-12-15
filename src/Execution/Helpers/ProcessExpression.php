@@ -931,9 +931,9 @@
 				};
 			}
 			
-			// Null literal: the result is unknown, as for any other NULL argument
+			// Null literal: not a number
 			if ($valueNode instanceof AstNull) {
-				return 'NULL';
+				return $this->visitNodeAndReturnSQL(new AstBool(false));
 			}
 
 			// Boolean literal: never numeric
@@ -953,13 +953,20 @@
 				default => null,
 			};
 
+			// A NULL value is not a number, so it yields false rather than the match's NULL
 			if ($typedResult === null) {
-				return $this->buildRegexMatch($string, self::REGEX_PATTERNS[$patternKey]);
+				return "({$string} IS NOT NULL AND " . $this->buildRegexMatch($string, self::REGEX_PATTERNS[$patternKey]) . ")";
 			}
 
-			// The type decides the result, except that a NULL value yields NULL
-			$resultSql = $this->visitNodeAndReturnSQL(new AstBool($typedResult));
-			return "CASE WHEN {$string} IS NULL THEN NULL ELSE {$resultSql} END";
+			$falseSql = $this->visitNodeAndReturnSQL(new AstBool(false));
+
+			if (!$typedResult) {
+				return $falseSql;
+			}
+
+			// The type decides the result, except that a NULL value yields false
+			$trueSql = $this->visitNodeAndReturnSQL(new AstBool(true));
+			return "CASE WHEN {$string} IS NULL THEN {$falseSql} ELSE {$trueSql} END";
 		}
 		
 		/**

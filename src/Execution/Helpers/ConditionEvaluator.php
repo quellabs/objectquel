@@ -140,13 +140,9 @@
 						default => throw new QuelException("Unknown operator {$ast->getOperator()}"),
 					};
 				
-				// Handle is_numeric, is_integer and is_float; a NULL value yields NULL, as in SQL
+				// Handle is_numeric, is_integer and is_float; a NULL value is not a number, so it yields false
 				case AstIsNumeric::class:
 					$value = self::evaluate($ast->getValue(), $contents, $row, $initialParams);
-					
-					if ($value === null) {
-						return null;
-					}
 					
 					return is_numeric($value);
 				
@@ -156,19 +152,11 @@
 				case AstIsInteger::class:
 					$value = self::evaluate($ast->getValue(), $contents, $row, $initialParams);
 					
-					if ($value === null) {
-						return null;
-					}
-					
 					return is_numeric($value) && (int)$value == $value;
 				
 				// Handle is_float - true if the value is numeric but not a whole number.
 				case AstIsFloat::class:
 					$value = self::evaluate($ast->getValue(), $contents, $row, $initialParams);
-					
-					if ($value === null) {
-						return null;
-					}
 					
 					return is_numeric($value) && (int)$value != $value;
 				
