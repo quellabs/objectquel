@@ -2,9 +2,12 @@
 	
 	namespace Quellabs\ObjectQuel\Planner\Helpers;
 	
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIdentifier;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRange;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeJsonSource;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRetrieve;
 	use Quellabs\ObjectQuel\ObjectQuel\AstInterface;
+	use Quellabs\ObjectQuel\ObjectQuel\Visitors\CollectNodes;
 	use Quellabs\ObjectQuel\Planner\Visitors\CheckAnyRangeReference;
 	use Quellabs\ObjectQuel\Planner\Visitors\CollectTempRangeNames;
 	use Quellabs\ObjectQuel\Planner\Visitors\CheckRangeReference;
@@ -91,6 +94,24 @@
 			return !$visitor->isFound();
 		}
 		
+		/**
+		 * Returns true if the given AST subtree references a JSON source range anywhere.
+		 * @param AstInterface $expression The AST subtree to inspect
+		 * @return bool
+		 */
+		public function referencesJsonSourceRange(AstInterface $expression): bool {
+			$collector = new CollectNodes(AstIdentifier::class);
+			$expression->accept($collector);
+
+			foreach ($collector->getCollectedNodes() as $identifier) {
+				if ($identifier->getRange() instanceof AstRangeJsonSource) {
+					return true;
+				}
+			}
+
+			return false;
+		}
+
 		/**
 		 * Returns true if any node in the given AST subtree references the specified range.
 		 * Delegates to RangeReferenceChecker, which short-circuits as soon as a match

@@ -8,6 +8,7 @@
 	use Quellabs\ObjectQuel\Metadata\EntityMetadataRecord;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIdentifier;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIfNull;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIsEmpty;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeDatabaseSubquery;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRetrieve;
 	use Quellabs\ObjectQuel\ObjectQuel\AstInterface;
@@ -41,6 +42,9 @@
 		
 		/** @var bool True once a non-nullable field reference has been found */
 		private bool $nonNullableFound = false;
+
+		/** @var array<class-string> Nodes that give a non-NULL result for a NULL argument, so a reference inside them doesn't prove the row exists */
+		private const NULL_TOLERANT_NODES = [AstIfNull::class, AstIsEmpty::class];
 		
 		/**
 		 * @param string $rangeName The range name to validate
@@ -77,10 +81,10 @@
 				return;
 			}
 
-			// A reference nested inside ifnull()/COALESCE() (either argument) never
-			// proves the row must exist, since either argument can be irrelevant
-			// depending on the other's nullability.
-			if ($this->isNestedInsideIfNull($node)) {
+			// A reference nested inside ifnull()/COALESCE() or is_empty() never
+			// proves the row must exist: these give a value for NULL, so a condition
+			// such as "is_empty(p.title)" holds for an unmatched row.
+			if ($this->isNestedInsideNullTolerantNode($node)) {
 				return;
 			}
 
@@ -108,14 +112,16 @@
 		}
 
 		/**
-		 * Returns true if any ancestor of $node is an AstIfNull node.
+		 * Returns true if any ancestor of $node gives a non-NULL result for a NULL argument.
 		 * @param AstInterface $node
 		 * @return bool
 		 */
-		private function isNestedInsideIfNull(AstInterface $node): bool {
+		private function isNestedInsideNullTolerantNode(AstInterface $node): bool {
 			for ($current = $node->getParent(); $current !== null; $current = $current->getParent()) {
-				if ($current instanceof AstIfNull) {
-					return true;
+				foreach (self::NULL_TOLERANT_NODES as $nodeClass) {
+					if ($current instanceof $nodeClass) {
+						return true;
+					}
 				}
 			}
 

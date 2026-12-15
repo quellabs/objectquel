@@ -10,6 +10,7 @@
 	use Quellabs\ObjectQuel\Capabilities\PlatformCapabilitiesInterface;
 	use Quellabs\ObjectQuel\DatabaseAdapter\Mapper\TypeMapper;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstCast;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstExists;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIdentifier;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeDatabase;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeDatabaseSubquery;
@@ -420,7 +421,8 @@
 			$expression->accept($collector);
 
 			foreach ($collector->getCollectedNodes() as $node) {
-				if ($node->hasParentIdentifier()) {
+				// exists(t) names the range itself, not a field it exports
+				if ($node->hasParentIdentifier() || $node->getParent() instanceof AstExists) {
 					continue;
 				}
 				

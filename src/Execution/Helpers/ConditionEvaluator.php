@@ -81,27 +81,10 @@
 				case AstNull::class:    // NULL literal
 					return null;
 				
-				// Handle arithmetic +/- nodes
+				// Handle arithmetic +, -, * and / nodes; a NULL operand gives NULL, as in SQL
 				case AstTerm::class:
-					$left  = self::toNumber(self::evaluate($ast->getLeft(),  $contents, $row, $initialParams));
-					$right = self::toNumber(self::evaluate($ast->getRight(), $contents, $row, $initialParams));
-					
-					return match ($ast->getOperator()) {
-						'+' => $left + $right,
-						'-' => $left - $right,
-						default => throw new QuelException("Unknown operator {$ast->getOperator()}"),
-					};
-				
-				// Handle arithmetic */÷ nodes
 				case AstFactor::class:
-					$left  = self::toNumber(self::evaluate($ast->getLeft(),  $contents, $row, $initialParams));
-					$right = self::toNumber(self::evaluate($ast->getRight(), $contents, $row, $initialParams));
-					
-					return match ($ast->getOperator()) {
-						'*' => $left * $right,
-						'/' => $left / $right,
-						default => throw new QuelException("Unknown operator {$ast->getOperator()}"),
-					};
+					return self::evaluateArithmetic($ast, $contents, $row, $initialParams);
 				
 				// Handle identifier node - fetch corresponding value from data row
 				// (Identifiers represent column/field names in the data)
@@ -140,21 +123,9 @@
 				case AstParameter::class:
 					return $initialParams[$ast->getName()];
 				
-				// Handle comparison expressions (e.g., a = b, x > y)
+				// Handle comparison expressions (e.g., a = b, x > y); a NULL operand gives NULL, as in SQL
 				case AstExpression::class:
-					$operator = $ast->getOperator();
-					$left = self::evaluate($ast->getLeft(), $contents, $row, $initialParams);
-
-					// Equality picks its matching strategy from the right-hand AST; ordering compares evaluated values
-					return match ($operator) {
-						'='        => self::evaluateEquals($left, $ast->getRight(), $contents, $row, $initialParams),
-						'<>', '!=' => !self::evaluateEquals($left, $ast->getRight(), $contents, $row, $initialParams),
-						'<'        => $left < self::evaluate($ast->getRight(), $contents, $row, $initialParams),
-						'>'        => $left > self::evaluate($ast->getRight(), $contents, $row, $initialParams),
-						'<='       => $left <= self::evaluate($ast->getRight(), $contents, $row, $initialParams),
-						'>='       => $left >= self::evaluate($ast->getRight(), $contents, $row, $initialParams),
-						default    => throw new QuelException("Unknown operator {$operator}"),
-					};
+					return self::evaluateComparison($ast, $contents, $row, $initialParams);
 				
 				// Handle logical operators (AND, OR) for boolean conditions
 				case AstBinaryOperator::class:
@@ -169,9 +140,14 @@
 						default => throw new QuelException("Unknown operator {$ast->getOperator()}"),
 					};
 				
-				// Handle is_numeric
+				// Handle is_numeric, is_integer and is_float; a NULL value yields NULL, as in SQL
 				case AstIsNumeric::class:
 					$value = self::evaluate($ast->getValue(), $contents, $row, $initialParams);
+					
+					if ($value === null) {
+						return null;
+					}
+					
 					return is_numeric($value);
 				
 				// Handle is_integer - true if the value represents a whole number.
@@ -179,18 +155,35 @@
 				// casting to int and back checks there is no fractional part.
 				case AstIsInteger::class:
 					$value = self::evaluate($ast->getValue(), $contents, $row, $initialParams);
+					
+					if ($value === null) {
+						return null;
+					}
+					
 					return is_numeric($value) && (int)$value == $value;
 				
 				// Handle is_float - true if the value is numeric but not a whole number.
 				case AstIsFloat::class:
 					$value = self::evaluate($ast->getValue(), $contents, $row, $initialParams);
+					
+					if ($value === null) {
+						return null;
+					}
+					
 					return is_numeric($value) && (int)$value != $value;
 				
-				// Handle concat()
+				// Handle concat() - NULL when any argument is NULL, as in MySQL
 				case AstConcat::class:
 					$parameters = [];
+
 					foreach ($ast->getParameters() as $parameter) {
-						$parameters[] = self::stringify(self::evaluate($parameter, $contents, $row, $initialParams));
+						$value = self::evaluate($parameter, $contents, $row, $initialParams);
+
+						if ($value === null) {
+							return null;
+						}
+
+						$parameters[] = self::stringify($value);
 					}
 					
 					return implode('', $parameters);
@@ -294,7 +287,7 @@
 				
 				// Exists() can only be used inside a database range
 				case AstExists::class:
-					return new QuelException("exists() is not allowed on non-database ranges");
+					throw new QuelException("exists() is not allowed on non-database ranges");
 				
 				// Handle search() on non-database ranges (JSON sources, temp tables, cross-joins).
 				case AstSearchInMemory::class:
@@ -310,19 +303,9 @@
 					$value = self::evaluate($ast->getExpression(), $contents, $row, $initialParams);
 					return $value !== null;
 				
-				// IN — checks whether the left side matches any value in the list.
+				// IN — checks whether the left side matches any value in the list, with SQL's NULL handling
 				case AstIn::class:
-					$needle = self::evaluate($ast->getIdentifier(), $contents, $row, $initialParams);
-						
-					foreach ($ast->getParameters() as $parameter) {
-						$candidate = self::evaluate($parameter, $contents, $row, $initialParams);
-						
-						if ($needle == $candidate) {
-							return true;
-						}
-					}
-					
-					return false;
+					return self::evaluateIn($ast, $contents, $row, $initialParams);
 				
 				// is_empty() — true when the value is null, empty string, or numeric zero
 				case AstIsEmpty::class:
@@ -415,43 +398,65 @@
 		}
 
 		/**
-		 * Evaluates equality: wildcard or exact match for a string literal, regexp match for a regexp, otherwise loose equality.
-		 * @param mixed $left The evaluated left-hand side value
-		 * @param AstInterface $rightAst The right-hand side AST node
+		 * Evaluates a comparison (=, <>, !=, <, >, <=, >=); NULL when either operand is NULL, as in SQL.
+		 * @param AstExpression $ast The comparison node
 		 * @param list<array<string, mixed>> $contents The full row dataset (used by aggregate functions)
 		 * @param array<string, mixed> $row The data row to evaluate against
 		 * @param array<string, mixed> $initialParams Parameters that can be referenced in the AST
-		 * @return bool
-		 * @throws QuelException When the right side contains an unknown AST node or operator
+		 * @return bool|null
+		 * @throws QuelException When an operand contains an unknown AST node or the operator is unknown
 		 */
-		private static function evaluateEquals(mixed $left, AstInterface $rightAst, array $contents, array $row, array $initialParams): bool {
-			if ($rightAst instanceof AstString) {
-				return self::evaluateStringLiteralEquals($left, $rightAst);
+		private static function evaluateComparison(AstExpression $ast, array $contents, array $row, array $initialParams): ?bool {
+			$operator = $ast->getOperator();
+			$left = self::evaluate($ast->getLeft(), $contents, $row, $initialParams);
+			$right = self::evaluate($ast->getRight(), $contents, $row, $initialParams);
+
+			if ($left === null || $right === null) {
+				return null;
 			}
 
-			$right = self::evaluate($rightAst, $contents, $row, $initialParams);
+			// Equality picks its matching strategy from the right-hand AST; ordering compares evaluated values
+			return match ($operator) {
+				'='        => self::evaluateEquals($left, $right, $ast->getRight()),
+				'<>', '!=' => !self::evaluateEquals($left, $right, $ast->getRight()),
+				'<'        => self::compareValues($left, $right) < 0,
+				'>'        => self::compareValues($left, $right) > 0,
+				'<='       => self::compareValues($left, $right) <= 0,
+				'>='       => self::compareValues($left, $right) >= 0,
+				default    => throw new QuelException("Unknown operator {$operator}"),
+			};
+		}
+
+		/**
+		 * Evaluates equality of two non-NULL values: pattern match for a string literal with unescaped *, ? or [...],
+		 * regexp match for a regexp, otherwise compareValues().
+		 * @param mixed $left The evaluated left-hand side value
+		 * @param mixed $right The evaluated right-hand side value
+		 * @param AstInterface $rightAst The right-hand side AST node
+		 * @return bool
+		 * @throws QuelException When the pattern cannot be evaluated
+		 */
+		private static function evaluateEquals(mixed $left, mixed $right, AstInterface $rightAst): bool {
+			if ($rightAst instanceof AstString && $rightAst->isPattern()) {
+				return self::matchesStringPattern($left, $rightAst);
+			}
 
 			// Regexp: AstRegExp evaluates to a RegExpValue carrier
 			if ($right instanceof RegExpValue) {
 				return (bool)preg_match($right->toPcre(), self::stringify($left));
 			}
 
-			// Plain equality — loose comparison to match SQL's implicit type coercion
-			return $left == $right;
+			return self::compareValues($left, $right) === 0;
 		}
 
 		/**
-		 * Compares a value against a string literal; unescaped *, ? and [...] match as a pattern, escaped ones literally.
+		 * Matches a value against a string literal pattern; unescaped *, ? and [...] match as a pattern, escaped ones literally.
 		 * @param mixed $left The evaluated left-hand side value
-		 * @param AstString $literal The right-hand side string literal
+		 * @param AstString $literal The right-hand side string literal, for which isPattern() is true
 		 * @return bool
 		 * @throws QuelException When the pattern cannot be evaluated
 		 */
-		private static function evaluateStringLiteralEquals(mixed $left, AstString $literal): bool {
-			if (!$literal->isPattern()) {
-				return $left == $literal->getValue();
-			}
-
+		private static function matchesStringPattern(mixed $left, AstString $literal): bool {
 			// Same translation as the SQL regex form; patterns ignore case in memory whatever the column collation, s lets * span newlines
 			$subject = self::stringify($left);
 
@@ -469,6 +474,94 @@
 			}
 
 			return $result === 1;
+		}
+
+		/**
+		 * Compares two non-NULL values as MySQL does with its default collation: two strings as text,
+		 * case-insensitively; otherwise as numbers, with booleans as 1/0 and strings converted by toNumber().
+		 * @param mixed $left
+		 * @param mixed $right
+		 * @return int Negative, zero or positive, as with <=>
+		 */
+		private static function compareValues(mixed $left, mixed $right): int {
+			// strcmp(), not <=>: PHP's <=> compares two numeric strings as numbers
+			if (is_string($left) && is_string($right)) {
+				return strcmp(mb_strtolower($left), mb_strtolower($right));
+			}
+
+			if (is_scalar($left) && is_scalar($right)) {
+				return self::toNumber($left) <=> self::toNumber($right);
+			}
+
+			// Non-scalar values (e.g. date objects) keep PHP's own comparison
+			return $left <=> $right;
+		}
+
+		/**
+		 * Evaluates IN as SQL does: true on a match; otherwise NULL when the needle or any candidate is NULL, else false.
+		 * @param AstIn $ast The IN node
+		 * @param list<array<string, mixed>> $contents The full row dataset (used by aggregate functions)
+		 * @param array<string, mixed> $row The data row to evaluate against
+		 * @param array<string, mixed> $initialParams Parameters that can be referenced in the AST
+		 * @return bool|null
+		 * @throws QuelException When the list contains an unknown AST node or operator
+		 */
+		private static function evaluateIn(AstIn $ast, array $contents, array $row, array $initialParams): ?bool {
+			$needle = self::evaluate($ast->getIdentifier(), $contents, $row, $initialParams);
+
+			if ($needle === null) {
+				return null;
+			}
+
+			$hasNullCandidate = false;
+
+			foreach ($ast->getParameters() as $parameter) {
+				$candidate = self::evaluate($parameter, $contents, $row, $initialParams);
+
+				if ($candidate === null) {
+					$hasNullCandidate = true;
+					continue;
+				}
+
+				if (self::compareValues($needle, $candidate) === 0) {
+					return true;
+				}
+			}
+
+			return $hasNullCandidate ? null : false;
+		}
+
+		/**
+		 * Evaluates +, -, * or / as MySQL does: NULL when either operand is NULL or on division by zero.
+		 * @param AstTerm|AstFactor $ast The arithmetic node
+		 * @param list<array<string, mixed>> $contents The full row dataset (used by aggregate functions)
+		 * @param array<string, mixed> $row The data row to evaluate against
+		 * @param array<string, mixed> $initialParams Parameters that can be referenced in the AST
+		 * @return int|float|null
+		 * @throws QuelException When an operand contains an unknown AST node or the operator is unknown
+		 */
+		private static function evaluateArithmetic(AstTerm|AstFactor $ast, array $contents, array $row, array $initialParams): int|float|null {
+			$left = self::evaluate($ast->getLeft(), $contents, $row, $initialParams);
+			$right = self::evaluate($ast->getRight(), $contents, $row, $initialParams);
+
+			if ($left === null || $right === null) {
+				return null;
+			}
+
+			$left = self::toNumber($left);
+			$right = self::toNumber($right);
+
+			if ($ast->getOperator() === '/' && $right == 0) {
+				return null;
+			}
+
+			return match ($ast->getOperator()) {
+				'+'     => $left + $right,
+				'-'     => $left - $right,
+				'*'     => $left * $right,
+				'/'     => $left / $right,
+				default => throw new QuelException("Unknown operator {$ast->getOperator()}"),
+			};
 		}
 		
 		/**
@@ -617,10 +710,8 @@
 		}
 		
 		/**
-		 * Coerces a mixed evaluation result to int|float for arithmetic operations.
-		 * Integers are returned as-is to preserve PHP's native int arithmetic.
-		 * Numeric strings and floats are cast to float.
-		 * Non-numeric values (null, bool, object) are treated as zero.
+		 * Converts a value to a number as MySQL does: integers as-is, booleans as 1/0, numeric strings and floats
+		 * to float, and other strings by their leading number ('12abc' is 12, 'abc' is 0). Callers handle NULL first.
 		 * @param mixed $value
 		 * @return int|float
 		 */
@@ -628,9 +719,17 @@
 			if (is_int($value)) {
 				return $value;
 			}
+
+			if (is_bool($value)) {
+				return $value ? 1 : 0;
+			}
 			
 			if (is_numeric($value)) {
 				return (float)$value;
+			}
+
+			if (is_string($value) && preg_match('/^\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?/', $value, $match)) {
+				return (float)$match[0];
 			}
 			
 			return 0;
@@ -638,9 +737,8 @@
 		
 		/**
 		 * Converts a mixed value to string for comparison or concatenation.
-		 * Null is coerced to empty string; all other scalars are cast normally.
-		 * Non-scalar types (arrays, objects without __toString) are not expected
-		 * here and will trigger a native PHP error, which is the correct behaviour.
+		 * Null is coerced to empty string and booleans become '1'/'0' as in MySQL; other scalars are cast normally.
+		 * Non-scalar types throw an InvalidArgumentException.
 		 * @param mixed $value
 		 * @return string
 		 */
@@ -653,6 +751,11 @@
 			// Otherwise it needs to be a scalar value (int, float, bool, string)
 			if (!is_scalar($value)) {
 				throw new \InvalidArgumentException('stringify() expects a scalar or null value');
+			}
+
+			// PHP renders false as '', MySQL as '0'
+			if (is_bool($value)) {
+				return $value ? '1' : '0';
 			}
 			
 			return (string)$value;

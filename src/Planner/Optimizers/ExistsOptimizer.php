@@ -3,9 +3,12 @@
 	namespace Quellabs\ObjectQuel\Planner\Optimizers;
 
 	use Quellabs\ObjectQuel\EntityStore;
+	use Quellabs\ObjectQuel\Exception\QuelException;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstCheckNotNull;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIdentifier;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeDatabase;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeDatabaseSubquery;
+	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeJsonSource;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\IdentifierType;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\NodeBinary;
 	use Quellabs\ObjectQuel\ObjectQuel\AstInterface;
@@ -32,6 +35,10 @@
 	 * is instead rewritten in place to the equivalent `<primary key> IS NOT NULL`
 	 * check, which is renderable and correct regardless of its enclosing logical
 	 * structure (there is no SQL rendering for a bare AstExists node).
+	 *
+	 * A JSON source or subquery range has no primary key, so only the AND-reachable form is
+	 * supported for it; any other `exists()` on it is rejected. A JSON range becomes an in-memory
+	 * INNER join; a subquery range is always a FROM range, so every row already has a match.
 	 */
 	class ExistsOptimizer {
 
@@ -46,30 +53,30 @@
 		}
 
 		/**
-		 * Main entry point for optimization. Extracts unconditionally-required EXISTS
-		 * operators from the query conditions and converts them to required ranges,
-		 * then rewrites any remaining EXISTS calls into NOT NULL checks.
+		 * Main entry point for optimization. Converts unconditionally-required EXISTS operators to required ranges,
+		 * rewrites remaining ones into NOT NULL checks, and rejects any left on a range without a primary key.
 		 * @param AstRetrieve $ast The retrieve AST node to optimize
+		 * @param PlanLogInterface $log
+		 * @return void
+		 * @throws QuelException When exists() on a JSON source or subquery range appears where it is not unconditionally required
 		 */
 		public function optimize(AstRetrieve $ast, PlanLogInterface $log = new NullPlanLog()): void {
-			// Fetch the conditions
 			$conditions = $ast->getConditions();
 
-			// Early return if no conditions to process
-			if ($conditions === null) {
-				return;
+			if ($conditions !== null) {
+				// Extract AND-reachable EXISTS operators from the condition tree
+				$existsList = $this->extractExistsOperators($ast, $conditions);
+
+				// Convert each extracted EXISTS to a required range (INNER JOIN)
+				foreach ($existsList as $exists) {
+					$this->setRangeRequiredForExists($ast, $exists, $log);
+				}
+
+				// Anything left (inside an OR, NOT, etc.) must still become renderable SQL
+				$this->replaceRemainingExistsWithNotNullChecks($ast, $log);
 			}
 
-			// Extract AND-reachable EXISTS operators from the condition tree
-			$existsList = $this->extractExistsOperators($ast, $conditions);
-
-			// Convert each extracted EXISTS to a required range (INNER JOIN)
-			foreach ($existsList as $exists) {
-				$this->setRangeRequiredForExists($ast, $exists, $log);
-			}
-
-			// Anything left (inside an OR, NOT, etc.) must still become renderable SQL
-			$this->replaceRemainingExistsWithNotNullChecks($ast, $log);
+			$this->rejectRemainingExistsOnRangesWithoutPrimaryKey($ast);
 		}
 
 		/**
@@ -90,8 +97,9 @@
 			// Fetch the range from the identifier
 			$existsRange = $identifier->getRange();
 
-			// Check that the range is a database range.
-			if (!$existsRange instanceof AstRangeDatabase) {
+			// Database ranges become an SQL INNER JOIN; JSON source ranges an in-memory one.
+			// A subquery range is a FROM range, so the dropped check already holds for every row.
+			if (!$existsRange instanceof AstRangeDatabase && !$existsRange instanceof AstRangeJsonSource) {
 				return;
 			}
 
@@ -291,5 +299,38 @@
 				"exists({$range->getName()}) is not unconditionally required (reachable through OR/NOT); rewritten to a NOT NULL check instead of forcing INNER JOIN",
 				$range->getName()
 			);
+		}
+
+		/**
+		 * Throws for an exists() on a JSON source or subquery range still in the query (projection, sort, having,
+		 * or a where position behind OR/NOT): without a primary key there is no per-row check for it.
+		 * @param AstRetrieve $ast The main query AST
+		 * @return void
+		 * @throws QuelException
+		 */
+		private function rejectRemainingExistsOnRangesWithoutPrimaryKey(AstRetrieve $ast): void {
+			$collector = new CollectNodes(AstExists::class);
+			$ast->acceptWithoutRanges($collector);
+
+			foreach ($collector->getCollectedNodes() as $exists) {
+				$identifier = $exists->getIdentifier();
+
+				if (!$identifier instanceof AstIdentifier) {
+					continue;
+				}
+
+				$range = $identifier->getRange();
+
+				if (!$range instanceof AstRangeJsonSource && !$range instanceof AstRangeDatabaseSubquery) {
+					continue;
+				}
+
+				$rangeKind = $range instanceof AstRangeJsonSource ? 'a JSON source' : 'a subquery';
+
+				throw new QuelException(
+					"exists({$identifier->getName()}) on {$rangeKind} range is only allowed in the where clause " .
+					"where every result row must satisfy it, not under or/not or outside the where clause"
+				);
+			}
 		}
 	}
