@@ -196,19 +196,32 @@
 		}
 		
 		/**
-		 * Process concatenation operations and convert to SQL CONCAT function
-		 * Takes an AstConcat node containing multiple parameters and generates
-		 * a SQL CONCAT function call with all parameters properly processed.
+		 * Renders concat() with MySQL semantics: NULL when any argument is NULL.
+		 * Other engines' CONCAT() skips NULLs, so there the call is wrapped in a CASE that restores this.
 		 * @param AstConcat $concat The concatenation AST node
-		 * @return string SQL CONCAT function call
+		 * @return string SQL expression
 		 */
 		public function handleConcat(AstConcat $concat): string {
-			$parts = array_map(
-				fn($param) => $this->visitNodeAndReturnSQL($param),
-				$concat->getParameters()
-			);
-			
-			return 'CONCAT(' . implode(', ', $parts) . ')';
+			$parts = [];
+			$nullChecks = [];
+
+			foreach ($concat->getParameters() as $parameter) {
+				$sql = $this->visitNodeAndReturnSQL($parameter);
+				$parts[] = $sql;
+
+				// String and number literals are never NULL
+				if (!$parameter instanceof AstString && !$parameter instanceof AstNumber) {
+					$nullChecks[] = "{$sql} IS NULL";
+				}
+			}
+
+			$concatSql = 'CONCAT(' . implode(', ', $parts) . ')';
+
+			if ($this->concatPropagatesNull() || $nullChecks === []) {
+				return $concatSql;
+			}
+
+			return 'CASE WHEN ' . implode(' OR ', $nullChecks) . " THEN NULL ELSE {$concatSql} END";
 		}
 
 		/**
@@ -281,6 +294,14 @@
 			return $this->visitNodeAndReturnSQL($ast->getExpression()) . ' IS NOT NULL';
 		}
 		
+		/**
+		 * Returns true when the engine's CONCAT() already yields NULL for a NULL argument (MySQL, MariaDB).
+		 * @return bool
+		 */
+		private function concatPropagatesNull(): bool {
+			return in_array($this->platform->getDatabaseType(), ['mysql', 'mariadb'], true);
+		}
+
 		/**
 		 * Visit an AST node and return its SQL representation.
 		 * Delegates to the main visitor to maintain proper isolation.

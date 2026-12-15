@@ -186,11 +186,18 @@
 					$value = self::evaluate($ast->getValue(), $contents, $row, $initialParams);
 					return is_numeric($value) && (int)$value != $value;
 				
-				// Handle concat()
+				// Handle concat() - NULL when any argument is NULL, as in MySQL
 				case AstConcat::class:
 					$parameters = [];
+
 					foreach ($ast->getParameters() as $parameter) {
-						$parameters[] = self::stringify(self::evaluate($parameter, $contents, $row, $initialParams));
+						$value = self::evaluate($parameter, $contents, $row, $initialParams);
+
+						if ($value === null) {
+							return null;
+						}
+
+						$parameters[] = self::stringify($value);
 					}
 					
 					return implode('', $parameters);
