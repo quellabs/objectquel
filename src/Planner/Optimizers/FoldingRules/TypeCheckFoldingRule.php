@@ -20,9 +20,8 @@
 	 * Folding rule for is_float(), is_integer(), and is_numeric() calls.
 	 *
 	 * Resolves these nodes to a boolean constant when the argument type is
-	 * statically known to be numeric. A NULL value yields false, so a check that
-	 * holds for the type folds to true only when the argument can never be NULL.
-	 * Returns null otherwise, leaving the node for SQL generation.
+	 * statically known to be numeric and the argument can never be NULL (a NULL
+	 * argument yields NULL). Returns null otherwise, leaving the node for SQL generation.
 	 */
 	class TypeCheckFoldingRule implements FoldingRuleInterface {
 		
@@ -96,17 +95,12 @@
 				return null;
 			}
 
-			// A check that fails for the type also fails for NULL, so it is always false
-			if (!in_array($type, $trueTypes, true)) {
-				return new AstBool(false);
-			}
-
-			// A check that holds for the type is false for NULL, so it is constant only if the value can't be NULL
+			// A NULL argument yields NULL, not a constant
 			if (!$this->isNeverNull($argument)) {
 				return null;
 			}
 			
-			return new AstBool(true);
+			return new AstBool(in_array($type, $trueTypes, true));
 		}
 		
 		/**

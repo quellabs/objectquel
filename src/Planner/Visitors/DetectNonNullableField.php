@@ -9,9 +9,6 @@
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIdentifier;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIfNull;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIsEmpty;
-	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIsFloat;
-	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIsInteger;
-	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstIsNumeric;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRangeDatabaseSubquery;
 	use Quellabs\ObjectQuel\ObjectQuel\Ast\AstRetrieve;
 	use Quellabs\ObjectQuel\ObjectQuel\AstInterface;
@@ -47,7 +44,7 @@
 		private bool $nonNullableFound = false;
 
 		/** @var array<class-string> Nodes that give a non-NULL result for a NULL argument, so a reference inside them doesn't prove the row exists */
-		private const NULL_TOLERANT_NODES = [AstIfNull::class, AstIsEmpty::class, AstIsNumeric::class, AstIsInteger::class, AstIsFloat::class];
+		private const NULL_TOLERANT_NODES = [AstIfNull::class, AstIsEmpty::class];
 		
 		/**
 		 * @param string $rangeName The range name to validate
@@ -84,9 +81,9 @@
 				return;
 			}
 
-			// A reference nested inside ifnull()/COALESCE(), is_empty() or a type check never
+			// A reference nested inside ifnull()/COALESCE() or is_empty() never
 			// proves the row must exist: these give a value for NULL, so a condition
-			// such as "not is_numeric(p.id)" holds for an unmatched row.
+			// such as "is_empty(p.title)" holds for an unmatched row.
 			if ($this->isNestedInsideNullTolerantNode($node)) {
 				return;
 			}
