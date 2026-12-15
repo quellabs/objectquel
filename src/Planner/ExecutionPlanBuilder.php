@@ -89,11 +89,6 @@
 				return $plan;
 			}
 
-			// With a database stage available, SQL also decides the constants inside the residual WHERE
-			if (!empty($this->stageFactory->findDatabaseSourceRanges($query))) {
-				$plan->setResidualConstants($this->filter->collectConstantLeaves($plan->getResidualConditions()));
-			}
-			
 			// Detect which temporary ranges need materialization as real temp tables.
 			// We must process these BEFORE creating the main database stage so that
 			// dependency edges can be registered correctly.
@@ -112,6 +107,8 @@
 			$this->buildDatabaseStage($plan, $query, $staticParams, $tempTableStageNames, $log);
 			
 			// JSON stages
+			$leftJoinedRanges = [];
+
 			foreach ($query->getOtherRanges() as $otherRange) {
 				// Create the stage
 				$stage = $this->stageFactory->createRangeExecutionStage($query, $otherRange, $staticParams);
@@ -148,6 +145,7 @@
 						
 					case 'left':
 						$joinReason = 'join condition only — unmatched DB rows kept with null JSON fields';
+						$leftJoinedRanges[] = $otherRange;
 						break;
 						
 					default:
@@ -159,6 +157,20 @@
 					"Non database range '{$otherRange->getName()}' uses {$joinType} join: {$joinReason}",
 					$otherRange->getName()
 				);
+			}
+
+			// A left join applies its join conditions itself; the residual WHERE must not drop its NULL-extended rows
+			foreach ($leftJoinedRanges as $range) {
+				$plan->setResidualConditions($this->filter->removeJoinConditionsToDatabaseRanges(
+					$plan->getResidualConditions(),
+					$range,
+					$query->getOtherRanges()
+				));
+			}
+
+			// With a database stage available, SQL also decides the constants inside the residual WHERE
+			if (!empty($this->stageFactory->findDatabaseSourceRanges($query))) {
+				$plan->setResidualConstants($this->filter->collectConstantLeaves($plan->getResidualConditions()));
 			}
 			
 			// Return the plan
