@@ -195,7 +195,7 @@
 			// Filter the conditions to include only those relevant to database ranges
 			// This removes conditions that can't be executed by the database engine
 			// and preserves the structure of AND/OR operations where possible
-			$dbQuery->setConditions($this->filter->isolateFilterConditionsForRange($range, $query->getConditions()));
+			$dbQuery->setConditions($this->filter->isolateFilterConditionsForRange($range, $query->getConditions(), $query->getRanges()));
 			
 			// Extract join conditions
 			$joinConditions = $this->filter->isolateJoinConditionsForRange($range, $query->getConditions());

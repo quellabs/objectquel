@@ -54,8 +54,8 @@
 			// Analyze each table/range reference for JOIN optimization opportunities
 			foreach ($ast->getRanges() as $range) {
 				// Only database ranges participate in SQL joins. Non-database ranges
-				// (JSON sources, etc.) are joined in memory by PlanExecutor — the
-				// isRequired() flag has no meaning for them and must not be modified.
+				// (JSON sources, etc.) are joined in memory by PlanExecutor, whose join
+				// type ExecutionStage::getJoinType() decides; this pass must not modify them.
 				if (
 					!$range instanceof AstRangeDatabase &&
 					!$range instanceof AstRangeDatabaseSubquery
