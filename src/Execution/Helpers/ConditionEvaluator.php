@@ -294,7 +294,7 @@
 				
 				// Exists() can only be used inside a database range
 				case AstExists::class:
-					return new QuelException("exists() is not allowed on non-database ranges");
+					throw new QuelException("exists() is not allowed on non-database ranges");
 				
 				// Handle search() on non-database ranges (JSON sources, temp tables, cross-joins).
 				case AstSearchInMemory::class:
