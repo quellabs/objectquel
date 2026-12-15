@@ -75,11 +75,40 @@
 		 * @return AstInterface|null The AND of every chunk left out of the database query, or null if none
 		 */
 		public function filterDatabaseIncompatibleConditions(?AstInterface $condition, array $dbRanges): ?AstInterface {
+			return $this->removeFullyAcceptedChunks($condition, $this->databaseCompatibilityPredicate($dbRanges));
+		}
+
+		/**
+		 * Removes the top-level AND chunks that join $range to database ranges only, keeping every other chunk.
+		 * A left-joined in-memory stage applies these chunks itself; filtering on them again would drop its NULL-extended rows.
+		 * @param AstInterface|null $condition The condition AST to filter
+		 * @param AstRange $range The left-joined in-memory range
+		 * @param array<int, AstRange> $inMemoryRanges All in-memory ranges of the query
+		 * @return AstInterface|null The AND of every remaining chunk, or null if none
+		 */
+		public function removeJoinConditionsToDatabaseRanges(?AstInterface $condition, AstRange $range, array $inMemoryRanges): ?AstInterface {
+			return $this->removeFullyAcceptedChunks($condition, function (AstInterface $node) use ($range, $inMemoryRanges): ?AstInterface {
+				if (!$node instanceof AstExpression || !$this->isJoinCondition($node, $range)) {
+					return null;
+				}
+
+				$otherSide = $this->analyzer->doesConditionInvolveRangeCached($node->getLeft(), $range) ? $node->getRight() : $node->getLeft();
+
+				return $this->analyzer->hasReferenceToAnyRange($otherSide, $inMemoryRanges) ? null : $node;
+			});
+		}
+
+		/**
+		 * Returns the AND of the top-level AND chunks that $predicate does not fully accept.
+		 * @param AstInterface|null $condition
+		 * @param callable(AstInterface): ?AstInterface $predicate Leaf acceptance test — only whether it returns null matters here
+		 * @return AstInterface|null
+		 */
+		private function removeFullyAcceptedChunks(?AstInterface $condition, callable $predicate): ?AstInterface {
 			if ($condition === null) {
 				return null;
 			}
 
-			$predicate = $this->databaseCompatibilityPredicate($dbRanges);
 			$remaining = [];
 
 			foreach ($this->splitTopLevelAndChunks($condition) as $chunk) {
@@ -127,6 +156,11 @@
 		 */
 		private function databaseCompatibilityPredicate(array $dbRanges): callable {
 			return function (AstInterface $node) use ($dbRanges): ?AstInterface {
+				// A leaf touching a JSON source range anywhere, even mixed with database fields, runs in memory
+				if ($this->analyzer->referencesJsonSourceRange($node)) {
+					return null;
+				}
+
 				// NodeSearch: keep only if every identifier references a DB range.
 				if ($node instanceof NodeSearch) {
 					foreach ($node->getIdentifiers() as $identifier) {
@@ -168,10 +202,13 @@
 		 *
 		 * @param AstRange $range The range to extract filter conditions for
 		 * @param AstInterface|null $whereCondition The complete WHERE condition AST
+		 * @param array<int, AstRange> $queryRanges All ranges of the query; a filter may reference none but $range
 		 * @return AstInterface|null The filter conditions for this range, or null if none exist
 		 */
-		public function isolateFilterConditionsForRange(AstRange $range, ?AstInterface $whereCondition): ?AstInterface {
-			return $this->filterTree($whereCondition, function (AstInterface $node) use ($range): ?AstInterface {
+		public function isolateFilterConditionsForRange(AstRange $range, ?AstInterface $whereCondition, array $queryRanges): ?AstInterface {
+			$otherRanges = array_filter($queryRanges, fn(AstRange $queryRange): bool => $queryRange->getName() !== $range->getName());
+
+			return $this->filterTree($whereCondition, function (AstInterface $node) use ($range, $otherRanges): ?AstInterface {
 				// NodeSearch (search()) references specific identifiers directly rather
 				// than wrapping them in an AstExpression — check each identifier individually.
 				if ($node instanceof NodeSearch) {
@@ -192,6 +229,11 @@
 					return null;
 				}
 				
+				// A leaf that also references another range (e.g. u.id + j.offset = 6) needs the joined row
+				if ($this->analyzer->hasReferenceToAnyRange($node, $otherRanges)) {
+					return null;
+				}
+
 				// Exclude join conditions: expressions where another range is also referenced.
 				// For AstExpression this is handled by isFilterCondition(); for single-operand
 				// nodes like AstIsFloat the range check above is sufficient on its own.
