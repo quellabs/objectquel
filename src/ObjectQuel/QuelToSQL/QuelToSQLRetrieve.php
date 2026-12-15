@@ -167,8 +167,8 @@
 				$value->accept($quelToSQLConvertToString);
 				$sqlResult = $quelToSQLConvertToString->getResult();
 				
-				// Check if the alias is not a complete entity
-				if (!empty($sqlResult)) {
+				// Skip values that produce no SQL; '0' is a real value, so this can't use empty()
+				if ($sqlResult !== '') {
 					if (!$this->identifierIsEntity($value->getExpression())) {
 						// Fetch the alias name
 						$aliasName = $value->getName();

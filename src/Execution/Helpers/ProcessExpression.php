@@ -915,11 +915,13 @@
 		 */
 		private function handleTypeCheckWithPattern(AstIsNumeric|AstIsInteger|AstIsFloat $ast, string $patternKey): string {
 			$valueNode = $ast->getValue();
+
+			// Rendering the argument also marks it visited, so the visitor doesn't append it again
+			$string = $this->visitNodeAndReturnSQL($valueNode);
 			
 			// String literal: use a platform-appropriate regex match with the pattern
 			if ($valueNode instanceof AstString) {
-				$literal = $this->identifierQuoter->quoteStringLiteral($valueNode->getValue());
-				return $this->buildRegexMatch($literal, self::REGEX_PATTERNS[$patternKey]);
+				return $this->buildRegexMatch($string, self::REGEX_PATTERNS[$patternKey]);
 			}
 			
 			// Numeric literal: evaluate at compile time
@@ -932,23 +934,35 @@
 				};
 			}
 			
-			// Boolean or null literal: never numeric
-			if ($valueNode instanceof AstBool || $valueNode instanceof AstNull) {
+			// Null literal: the result is unknown, as for any other NULL argument
+			if ($valueNode instanceof AstNull) {
+				return 'NULL';
+			}
+
+			// Boolean literal: never numeric
+			if ($valueNode instanceof AstBool) {
 				return '0';
 			}
 			
 			// Identifier: use type inference to avoid a runtime regex match where possible
 			$inferredType = $this->typeInference->inferReturnType($valueNode);
-			$string = $this->visitNodeAndReturnSQL($valueNode);
-			
-			return match ([$patternKey, $inferredType]) {
-				['NUMERIC', 'int'], ['NUMERIC', 'integer'], ['NUMERIC', 'float'] => '1',
-				['INTEGER', 'int'], ['INTEGER', 'integer'] => '1',
-				['INTEGER', 'float'] => '0',
-				['FLOAT', 'float'] => '1',
-				['FLOAT', 'int'], ['FLOAT', 'integer'] => '0',
-				default => $this->buildRegexMatch($string, self::REGEX_PATTERNS[$patternKey]),
+
+			$typedResult = match ([$patternKey, $inferredType]) {
+				['NUMERIC', 'int'], ['NUMERIC', 'integer'], ['NUMERIC', 'float'] => true,
+				['INTEGER', 'int'], ['INTEGER', 'integer'] => true,
+				['INTEGER', 'float'] => false,
+				['FLOAT', 'float'] => true,
+				['FLOAT', 'int'], ['FLOAT', 'integer'] => false,
+				default => null,
 			};
+
+			if ($typedResult === null) {
+				return $this->buildRegexMatch($string, self::REGEX_PATTERNS[$patternKey]);
+			}
+
+			// The type decides the result, except that a NULL value yields NULL
+			$resultSql = $this->visitNodeAndReturnSQL(new AstBool($typedResult));
+			return "CASE WHEN {$string} IS NULL THEN NULL ELSE {$resultSql} END";
 		}
 		
 		/**
