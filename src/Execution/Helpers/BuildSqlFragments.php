@@ -207,6 +207,12 @@
 
 			foreach ($concat->getParameters() as $parameter) {
 				$sql = $this->visitNodeAndReturnSQL($parameter);
+
+				// PostgreSQL can't infer a bound parameter's type inside CONCAT() or IS NULL
+				if ($parameter instanceof AstParameter && $this->requiresTypedConcatParameters()) {
+					$sql = "CAST({$sql} AS TEXT)";
+				}
+
 				$parts[] = $sql;
 
 				// String and number literals are never NULL
@@ -292,6 +298,14 @@
 		 */
 		public function handleCheckNotNull(AstCheckNotNull $ast): string {
 			return $this->visitNodeAndReturnSQL($ast->getExpression()) . ' IS NOT NULL';
+		}
+		
+		/**
+		 * Returns true when a bound parameter passed to CONCAT() needs an explicit type (PostgreSQL).
+		 * @return bool
+		 */
+		private function requiresTypedConcatParameters(): bool {
+			return $this->platform->getDatabaseType() === 'pgsql';
 		}
 		
 		/**
