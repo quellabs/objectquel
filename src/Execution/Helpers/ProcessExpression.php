@@ -151,6 +151,10 @@
 				}
 			}
 			
+			if ($operator === '/' && !$this->divisionFollowsMysql()) {
+				return $this->handleDivision($ast);
+			}
+
 			// Parenthesize operands as needed to preserve precedence (see operandSql()).
 			$parentPrecedence = self::OPERATOR_PRECEDENCE[$operator] ?? null;
 			$isLogical = in_array($operator, ['AND', 'OR'], true);
@@ -158,6 +162,46 @@
 			$rightResult = $this->operandSql($ast->getRight(), $parentPrecedence, true, $isLogical);
 
 			return "{$leftResult} {$operator} {$rightResult}";
+		}
+
+		/**
+		 * Renders a division with MySQL semantics on engines that differ: a fractional result for
+		 * integer operands (7 / 2 is 3.5, not 3) and NULL for division by zero instead of an error.
+		 * @param NodeBinary $ast The division node
+		 * @return string
+		 */
+		private function handleDivision(NodeBinary $ast): string {
+			// CAST() and NULLIF() delimit their argument, so neither operand needs parentheses
+			$leftResult = $this->operandSql($ast->getLeft(), null, false, false);
+			$rightResult = $this->operandSql($ast->getRight(), null, true, false);
+			$resultType = $this->typeInference->inferReturnType($ast);
+
+			// A float division is already fractional; date and interval arithmetic must keep its operand types
+			if (!in_array($resultType, ['float', 'datetime', 'interval'], true)) {
+				$leftResult = "CAST({$leftResult} AS {$this->fractionalNumericType()})";
+			}
+
+			return "{$leftResult} / NULLIF({$rightResult}, 0)";
+		}
+
+		/**
+		 * Returns true when the engine's "/" already has MySQL semantics (MySQL, MariaDB).
+		 * @return bool
+		 */
+		private function divisionFollowsMysql(): bool {
+			return in_array($this->platform->getDatabaseType(), ['mysql', 'mariadb'], true);
+		}
+
+		/**
+		 * Returns the engine's type for a fractional division operand.
+		 * @return string
+		 */
+		private function fractionalNumericType(): string {
+			return match ($this->platform->getDatabaseType()) {
+				'pgsql'  => 'NUMERIC',
+				'sqlite' => 'REAL',
+				default  => 'FLOAT',
+			};
 		}
 
 		/**
