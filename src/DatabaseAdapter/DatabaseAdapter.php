@@ -141,6 +141,9 @@
 			// would silently do nothing on SQLite.
 			if ($this->getDatabaseType() === 'sqlite') {
 				$this->execute('PRAGMA foreign_keys = ON');
+
+				// SQLite parses REGEXP but has no implementation until one is registered
+				SqliteRegexpFunction::register($connection->getDriver());
 			}
 		}
 		
