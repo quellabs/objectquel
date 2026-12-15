@@ -75,11 +75,40 @@
 		 * @return AstInterface|null The AND of every chunk left out of the database query, or null if none
 		 */
 		public function filterDatabaseIncompatibleConditions(?AstInterface $condition, array $dbRanges): ?AstInterface {
+			return $this->removeFullyAcceptedChunks($condition, $this->databaseCompatibilityPredicate($dbRanges));
+		}
+
+		/**
+		 * Removes the top-level AND chunks that join $range to database ranges only, keeping every other chunk.
+		 * A left-joined in-memory stage applies these chunks itself; filtering on them again would drop its NULL-extended rows.
+		 * @param AstInterface|null $condition The condition AST to filter
+		 * @param AstRange $range The left-joined in-memory range
+		 * @param array<int, AstRange> $inMemoryRanges All in-memory ranges of the query
+		 * @return AstInterface|null The AND of every remaining chunk, or null if none
+		 */
+		public function removeJoinConditionsToDatabaseRanges(?AstInterface $condition, AstRange $range, array $inMemoryRanges): ?AstInterface {
+			return $this->removeFullyAcceptedChunks($condition, function (AstInterface $node) use ($range, $inMemoryRanges): ?AstInterface {
+				if (!$node instanceof AstExpression || !$this->isJoinCondition($node, $range)) {
+					return null;
+				}
+
+				$otherSide = $this->analyzer->doesConditionInvolveRangeCached($node->getLeft(), $range) ? $node->getRight() : $node->getLeft();
+
+				return $this->analyzer->hasReferenceToAnyRange($otherSide, $inMemoryRanges) ? null : $node;
+			});
+		}
+
+		/**
+		 * Returns the AND of the top-level AND chunks that $predicate does not fully accept.
+		 * @param AstInterface|null $condition
+		 * @param callable(AstInterface): ?AstInterface $predicate Leaf acceptance test — only whether it returns null matters here
+		 * @return AstInterface|null
+		 */
+		private function removeFullyAcceptedChunks(?AstInterface $condition, callable $predicate): ?AstInterface {
 			if ($condition === null) {
 				return null;
 			}
 
-			$predicate = $this->databaseCompatibilityPredicate($dbRanges);
 			$remaining = [];
 
 			foreach ($this->splitTopLevelAndChunks($condition) as $chunk) {
