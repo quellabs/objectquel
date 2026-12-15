@@ -127,6 +127,11 @@
 		 */
 		private function databaseCompatibilityPredicate(array $dbRanges): callable {
 			return function (AstInterface $node) use ($dbRanges): ?AstInterface {
+				// A leaf touching a JSON source range anywhere, even mixed with database fields, runs in memory
+				if ($this->analyzer->referencesJsonSourceRange($node)) {
+					return null;
+				}
+
 				// NodeSearch: keep only if every identifier references a DB range.
 				if ($node instanceof NodeSearch) {
 					foreach ($node->getIdentifiers() as $identifier) {
@@ -168,10 +173,13 @@
 		 *
 		 * @param AstRange $range The range to extract filter conditions for
 		 * @param AstInterface|null $whereCondition The complete WHERE condition AST
+		 * @param array<int, AstRange> $queryRanges All ranges of the query; a filter may reference none but $range
 		 * @return AstInterface|null The filter conditions for this range, or null if none exist
 		 */
-		public function isolateFilterConditionsForRange(AstRange $range, ?AstInterface $whereCondition): ?AstInterface {
-			return $this->filterTree($whereCondition, function (AstInterface $node) use ($range): ?AstInterface {
+		public function isolateFilterConditionsForRange(AstRange $range, ?AstInterface $whereCondition, array $queryRanges): ?AstInterface {
+			$otherRanges = array_filter($queryRanges, fn(AstRange $queryRange): bool => $queryRange->getName() !== $range->getName());
+
+			return $this->filterTree($whereCondition, function (AstInterface $node) use ($range, $otherRanges): ?AstInterface {
 				// NodeSearch (search()) references specific identifiers directly rather
 				// than wrapping them in an AstExpression — check each identifier individually.
 				if ($node instanceof NodeSearch) {
@@ -192,6 +200,11 @@
 					return null;
 				}
 				
+				// A leaf that also references another range (e.g. u.id + j.offset = 6) needs the joined row
+				if ($this->analyzer->hasReferenceToAnyRange($node, $otherRanges)) {
+					return null;
+				}
+
 				// Exclude join conditions: expressions where another range is also referenced.
 				// For AstExpression this is handled by isFilterCondition(); for single-operand
 				// nodes like AstIsFloat the range check above is sufficient on its own.
