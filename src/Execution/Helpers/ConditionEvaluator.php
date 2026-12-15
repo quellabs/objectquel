@@ -629,9 +629,8 @@
 		
 		/**
 		 * Converts a mixed value to string for comparison or concatenation.
-		 * Null is coerced to empty string; all other scalars are cast normally.
-		 * Non-scalar types (arrays, objects without __toString) are not expected
-		 * here and will trigger a native PHP error, which is the correct behaviour.
+		 * Null is coerced to empty string and booleans become '1'/'0' as in MySQL; other scalars are cast normally.
+		 * Non-scalar types throw an InvalidArgumentException.
 		 * @param mixed $value
 		 * @return string
 		 */
@@ -644,6 +643,11 @@
 			// Otherwise it needs to be a scalar value (int, float, bool, string)
 			if (!is_scalar($value)) {
 				throw new \InvalidArgumentException('stringify() expects a scalar or null value');
+			}
+
+			// PHP renders false as '', MySQL as '0'
+			if (is_bool($value)) {
+				return $value ? '1' : '0';
 			}
 			
 			return (string)$value;

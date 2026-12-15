@@ -48,6 +48,12 @@
 		/** @var string|null Schema that qualifies routine names, or null for none */
 		private ?string $routineSchema;
 
+		/** @var array<string, mixed> Query parameters, by reference; their values decide how some are cast */
+		private array $parameters;
+
+		/** @var ResolveType Infers expression types, used to recognise boolean concat() arguments */
+		private ResolveType $typeInference;
+
 		/**
 		 * Constructor - initializes the SQL builder helper with required dependencies
 		 * @param EntityStore $entityStore Entity metadata store
@@ -57,13 +63,15 @@
 		 *        what the outer query expects (e.g. "x.id" instead of "y.id")
 		 * @param PlatformCapabilitiesInterface $platform Database engine capability descriptor
 		 * @param string|null $routineSchema Schema that qualifies routine names, or null for none
+		 * @param array<string, mixed> $parameters Query parameters, by reference
 		 */
 		public function __construct(
 			EntityStore           $entityStore,
 			SqlGeneratorInterface $mainVisitor,
 			?string               $subqueryAliasRangeName = null,
 			PlatformCapabilitiesInterface $platform = new NullPlatformCapabilities(),
-			?string               $routineSchema = null
+			?string               $routineSchema = null,
+			array                 &$parameters = []
 		) {
 			$this->entityStore = $entityStore;
 			$this->mainVisitor = $mainVisitor;
@@ -71,6 +79,8 @@
 			$this->identifierQuoter = new SqlIdentifierQuoter($platform);
 			$this->platform = $platform;
 			$this->routineSchema = $routineSchema;
+			$this->parameters = &$parameters;
+			$this->typeInference = new ResolveType($entityStore);
 		}
 		
 		/**
@@ -206,13 +216,7 @@
 			$nullChecks = [];
 
 			foreach ($concat->getParameters() as $parameter) {
-				$sql = $this->visitNodeAndReturnSQL($parameter);
-
-				// PostgreSQL can't infer a bound parameter's type inside CONCAT() or IS NULL
-				if ($parameter instanceof AstParameter && $this->requiresTypedConcatParameters()) {
-					$sql = "CAST({$sql} AS TEXT)";
-				}
-
+				$sql = $this->castConcatArgument($parameter, $this->visitNodeAndReturnSQL($parameter));
 				$parts[] = $sql;
 
 				// String and number literals are never NULL
@@ -301,11 +305,30 @@
 		}
 		
 		/**
-		 * Returns true when a bound parameter passed to CONCAT() needs an explicit type (PostgreSQL).
-		 * @return bool
+		 * Casts a concat() argument where the engine needs it. On PostgreSQL booleans become 1/0 as in MySQL,
+		 * not t/f, and a bound parameter gets an explicit type, which CONCAT() and IS NULL can't infer.
+		 * @param AstInterface $argument The argument node
+		 * @param string $sql The argument's rendered SQL
+		 * @return string
 		 */
-		private function requiresTypedConcatParameters(): bool {
-			return $this->platform->getDatabaseType() === 'pgsql';
+		private function castConcatArgument(AstInterface $argument, string $sql): string {
+			if ($this->platform->getDatabaseType() !== 'pgsql') {
+				return $sql;
+			}
+
+			if ($argument instanceof AstParameter) {
+				if (is_bool($this->parameters[$argument->getName()] ?? null)) {
+					return "CAST(CAST({$sql} AS BOOLEAN) AS INTEGER)";
+				}
+
+				return "CAST({$sql} AS TEXT)";
+			}
+
+			if (in_array($this->typeInference->inferReturnType($argument), ['bool', 'boolean'], true)) {
+				return "CAST(({$sql}) AS INTEGER)";
+			}
+
+			return $sql;
 		}
 		
 		/**
