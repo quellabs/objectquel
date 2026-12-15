@@ -48,6 +48,12 @@
 		/** @var string|null Schema that qualifies routine names, or null for none */
 		private ?string $routineSchema;
 
+		/** @var array<string, mixed> Query parameters, by reference; their values decide how some are cast */
+		private array $parameters;
+
+		/** @var ResolveType Infers expression types, used to recognise boolean concat() arguments */
+		private ResolveType $typeInference;
+
 		/**
 		 * Constructor - initializes the SQL builder helper with required dependencies
 		 * @param EntityStore $entityStore Entity metadata store
@@ -57,13 +63,15 @@
 		 *        what the outer query expects (e.g. "x.id" instead of "y.id")
 		 * @param PlatformCapabilitiesInterface $platform Database engine capability descriptor
 		 * @param string|null $routineSchema Schema that qualifies routine names, or null for none
+		 * @param array<string, mixed> $parameters Query parameters, by reference
 		 */
 		public function __construct(
 			EntityStore           $entityStore,
 			SqlGeneratorInterface $mainVisitor,
 			?string               $subqueryAliasRangeName = null,
 			PlatformCapabilitiesInterface $platform = new NullPlatformCapabilities(),
-			?string               $routineSchema = null
+			?string               $routineSchema = null,
+			array                 &$parameters = []
 		) {
 			$this->entityStore = $entityStore;
 			$this->mainVisitor = $mainVisitor;
@@ -71,6 +79,8 @@
 			$this->identifierQuoter = new SqlIdentifierQuoter($platform);
 			$this->platform = $platform;
 			$this->routineSchema = $routineSchema;
+			$this->parameters = &$parameters;
+			$this->typeInference = new ResolveType($entityStore);
 		}
 		
 		/**
@@ -196,19 +206,32 @@
 		}
 		
 		/**
-		 * Process concatenation operations and convert to SQL CONCAT function
-		 * Takes an AstConcat node containing multiple parameters and generates
-		 * a SQL CONCAT function call with all parameters properly processed.
+		 * Renders concat() with MySQL semantics: NULL when any argument is NULL.
+		 * Other engines' CONCAT() skips NULLs, so there the call is wrapped in a CASE that restores this.
 		 * @param AstConcat $concat The concatenation AST node
-		 * @return string SQL CONCAT function call
+		 * @return string SQL expression
 		 */
 		public function handleConcat(AstConcat $concat): string {
-			$parts = array_map(
-				fn($param) => $this->visitNodeAndReturnSQL($param),
-				$concat->getParameters()
-			);
-			
-			return 'CONCAT(' . implode(', ', $parts) . ')';
+			$parts = [];
+			$nullChecks = [];
+
+			foreach ($concat->getParameters() as $parameter) {
+				$sql = $this->castConcatArgument($parameter, $this->visitNodeAndReturnSQL($parameter));
+				$parts[] = $sql;
+
+				// String and number literals are never NULL
+				if (!$parameter instanceof AstString && !$parameter instanceof AstNumber) {
+					$nullChecks[] = "{$sql} IS NULL";
+				}
+			}
+
+			$concatSql = 'CONCAT(' . implode(', ', $parts) . ')';
+
+			if ($this->concatPropagatesNull() || $nullChecks === []) {
+				return $concatSql;
+			}
+
+			return 'CASE WHEN ' . implode(' OR ', $nullChecks) . " THEN NULL ELSE {$concatSql} END";
 		}
 
 		/**
@@ -281,6 +304,41 @@
 			return $this->visitNodeAndReturnSQL($ast->getExpression()) . ' IS NOT NULL';
 		}
 		
+		/**
+		 * Casts a concat() argument where the engine needs it. On PostgreSQL booleans become 1/0 as in MySQL,
+		 * not t/f, and a bound parameter gets an explicit type, which CONCAT() and IS NULL can't infer.
+		 * @param AstInterface $argument The argument node
+		 * @param string $sql The argument's rendered SQL
+		 * @return string
+		 */
+		private function castConcatArgument(AstInterface $argument, string $sql): string {
+			if ($this->platform->getDatabaseType() !== 'pgsql') {
+				return $sql;
+			}
+
+			if ($argument instanceof AstParameter) {
+				if (is_bool($this->parameters[$argument->getName()] ?? null)) {
+					return "CAST(CAST({$sql} AS BOOLEAN) AS INTEGER)";
+				}
+
+				return "CAST({$sql} AS TEXT)";
+			}
+
+			if (in_array($this->typeInference->inferReturnType($argument), ['bool', 'boolean'], true)) {
+				return "CAST(({$sql}) AS INTEGER)";
+			}
+
+			return $sql;
+		}
+		
+		/**
+		 * Returns true when the engine's CONCAT() already yields NULL for a NULL argument (MySQL, MariaDB).
+		 * @return bool
+		 */
+		private function concatPropagatesNull(): bool {
+			return in_array($this->platform->getDatabaseType(), ['mysql', 'mariadb'], true);
+		}
+
 		/**
 		 * Visit an AST node and return its SQL representation.
 		 * Delegates to the main visitor to maintain proper isolation.
