@@ -321,19 +321,11 @@
 		}
 		
 		/**
-		 * Convert a LIKE-chain search() to a series of LIKE / NOT LIKE conditions.
-		 *
-		 * Term buckets (or_terms, and_terms, not_terms) are read directly from the node
-		 * when the search string was a literal at planning time. When the search string
-		 * is a runtime parameter, the buckets are null and the string is parsed here
-		 * once the parameter value is available in $this->parameters.
-		 *
-		 * Each identifier in the search list produces its own group of LIKE conditions.
-		 * The groups are joined with OR so a match in any searched column satisfies the
-		 * condition.
-		 *
+		 * Convert a LIKE-chain search() to LIKE / NOT LIKE conditions over all searched columns.
+		 * The columns are treated as one document, as full-text MATCH(a, b) does: an or-term or
+		 * and-term may match in any column, and a not-term may appear in none of them.
 		 * @param AstSearchLike $search The LIKE-chain search AST node
-		 * @return string SQL OR-joined LIKE conditions wrapped in parentheses
+		 * @return string SQL condition wrapped in parentheses
 		 * @throws EntityResolutionException
 		 * @throws QuelException
 		 */
@@ -341,17 +333,29 @@
 			// getParsed() returns null when the search string was a runtime parameter
 			// at planning time; parse it now that the value is available.
 			$parsed = $search->getParsed() ?? $search->parseSearchData($this->parameters);
-
+			$columnNames = array_map(fn($identifier) => $this->buildColumnName($identifier), $search->getIdentifiers());
 			$conditions = [];
 
-			foreach ($search->getIdentifiers() as $identifier) {
-				// Build LIKE / NOT LIKE conditions for this column
-				$columnName = $this->buildColumnName($identifier);
-				$fieldConditions = $this->buildFieldConditions($columnName, $parsed, $search->getSearchKey());
+			// At least one or-term must appear in some column
+			if (!empty($parsed['or_terms'])) {
+				$matches = [];
 
-				// Group the conditions for this column with AND, then collect them
-				if (!empty($fieldConditions)) {
-					$conditions[] = '(' . implode(' AND ', $fieldConditions) . ')';
+				foreach ($parsed['or_terms'] as $term) {
+					$matches[] = $this->buildTermInAnyColumn($columnNames, $term);
+				}
+
+				$conditions[] = '(' . implode(' OR ', $matches) . ')';
+			}
+
+			// Every and-term must appear in some column
+			foreach ($parsed['and_terms'] as $term) {
+				$conditions[] = '(' . $this->buildTermInAnyColumn($columnNames, $term) . ')';
+			}
+
+			// No not-term may appear in any column; a NULL column contains nothing
+			foreach ($parsed['not_terms'] as $term) {
+				foreach ($columnNames as $columnName) {
+					$conditions[] = "COALESCE({$columnName}, '') NOT LIKE " . $this->bindLikeTerm($term);
 				}
 			}
 
@@ -363,7 +367,7 @@
 				unset($this->parameters[$search->getExclusiveParameterName()]);
 			}
 
-			return '(' . implode(' OR ', $conditions) . ')';
+			return '(' . implode(' AND ', $conditions) . ')';
 		}
 		
 		/**
@@ -399,82 +403,31 @@
 		}
 		
 		/**
-		 * Builds field-specific conditions for different term types (OR, AND, NOT).
-		 * Creates SQL conditions for a single field based on parsed search terms.
-		 * Handles three types of search logic: OR (any term matches), AND (all terms
-		 * must match), and NOT (terms must not match).
-		 * @param string $columnName The SQL column name to search in
-		 * @param array{
-		 *     or_terms: string[],
-		 *     and_terms: string[],
-		 *     not_terms: string[]
-		 * } $parsed
-		 * @param string $searchKey Unique key for parameter naming
-		 * @return string[] Array of SQL condition groups
+		 * Builds "colA LIKE :p1 OR colB LIKE :p2 ..." for one search term.
+		 * @param string[] $columnNames SQL column names to search in
+		 * @param string $term The search term
+		 * @return string SQL conditions joined with OR, without surrounding parentheses
 		 */
-		private function buildFieldConditions(string $columnName, array $parsed, string $searchKey): array {
-			$fieldConditions = [];
-			
-			// Define term types and their SQL operators
-			$termTypes = [
-				'or_terms'  => ['operator' => 'OR', 'comparison' => 'LIKE'],      // Any term matches
-				'and_terms' => ['operator' => 'AND', 'comparison' => 'LIKE'],     // All terms match
-				'not_terms' => ['operator' => 'AND', 'comparison' => 'NOT LIKE']  // No terms match
-			];
-			
-			// Process each term type
-			foreach ($termTypes as $termType => $config) {
-				// Build the conditions
-				$termConditions = $this->buildTermConditions(
-					$columnName,
-					$parsed[$termType],
-					$config,
-					$termType,
-					$searchKey
-				);
-				
-				// Group conditions for this term type
-				if (!empty($termConditions)) {
-					$fieldConditions[] = '(' . implode(" {$config['operator']} ", $termConditions) . ')';
-				}
+		private function buildTermInAnyColumn(array $columnNames, string $term): string {
+			$matches = [];
+
+			foreach ($columnNames as $columnName) {
+				$matches[] = "{$columnName} LIKE " . $this->bindLikeTerm($term);
 			}
-			
-			return $fieldConditions;
+
+			return implode(' OR ', $matches);
 		}
 		
 		/**
-		 * Builds conditions for a specific term type (or_terms, and_terms, not_terms).
-		 * Creates individual SQL LIKE/NOT LIKE conditions for each search term
-		 * and adds the corresponding parameters to the parameters array.
-		 * @param string $columnName The SQL column name to search in
-		 * @param string[] $terms Array of search terms for this type
-		 * @param array{operator: string, comparison: string} $config Configuration with operator and comparison type
-		 * @param string $termType The type of terms being processed
-		 * @param string $searchKey Unique key for parameter naming
-		 * @return string[] Array of individual SQL conditions
+		 * Binds a search term as a fresh '%term%' parameter and returns its placeholder.
+		 * Each use gets its own parameter, since not every driver accepts a repeated named placeholder.
+		 * @param string $term The search term
+		 * @return string The placeholder, e.g. :inject_abc123
 		 */
-		private function buildTermConditions(
-			string $columnName,
-			array $terms,
-			array $config,
-			string $termType,
-			string $searchKey
-		): array {
-			$termConditions = [];
-			
-			// Create a condition for each search term
-			foreach ($terms as $index => $term) {
-				// Generate unique parameter name
-				$paramName = "inject_" . uniqid();
-				
-				// Create SQL condition with parameter placeholder
-				$termConditions[] = "{$columnName} {$config['comparison']} :{$paramName}";
-				
-				// Add parameter with wildcard wrapping for LIKE operations
-				$this->parameters[$paramName] = "%{$term}%";
-			}
-			
-			return $termConditions;
+		private function bindLikeTerm(string $term): string {
+			$paramName = "inject_" . uniqid();
+			$this->parameters[$paramName] = "%{$term}%";
+			return ":{$paramName}";
 		}
 		
 		/**
