@@ -397,17 +397,17 @@
 			return match ($operator) {
 				'='        => self::evaluateEquals($left, $right, $ast->getRight()),
 				'<>', '!=' => !self::evaluateEquals($left, $right, $ast->getRight()),
-				'<'        => $left < $right,
-				'>'        => $left > $right,
-				'<='       => $left <= $right,
-				'>='       => $left >= $right,
+				'<'        => self::compareValues($left, $right) < 0,
+				'>'        => self::compareValues($left, $right) > 0,
+				'<='       => self::compareValues($left, $right) <= 0,
+				'>='       => self::compareValues($left, $right) >= 0,
 				default    => throw new QuelException("Unknown operator {$operator}"),
 			};
 		}
 
 		/**
 		 * Evaluates equality of two non-NULL values: wildcard match for a string literal with unescaped * or ?,
-		 * regexp match for a regexp, otherwise loose equality.
+		 * regexp match for a regexp, otherwise compareValues().
 		 * @param mixed $left The evaluated left-hand side value
 		 * @param mixed $right The evaluated right-hand side value
 		 * @param AstInterface $rightAst The right-hand side AST node
@@ -424,8 +424,28 @@
 				return (bool)preg_match($right->toPcre(), self::stringify($left));
 			}
 
-			// Plain equality — loose comparison to match SQL's implicit type coercion
-			return $left == $right;
+			return self::compareValues($left, $right) === 0;
+		}
+
+		/**
+		 * Compares two non-NULL values as MySQL does with its default collation: two strings as text,
+		 * case-insensitively; otherwise as numbers, with booleans as 1/0 and strings converted by toNumber().
+		 * @param mixed $left
+		 * @param mixed $right
+		 * @return int Negative, zero or positive, as with <=>
+		 */
+		private static function compareValues(mixed $left, mixed $right): int {
+			// strcmp(), not <=>: PHP's <=> compares two numeric strings as numbers
+			if (is_string($left) && is_string($right)) {
+				return strcmp(mb_strtolower($left), mb_strtolower($right));
+			}
+
+			if (is_scalar($left) && is_scalar($right)) {
+				return self::toNumber($left) <=> self::toNumber($right);
+			}
+
+			// Non-scalar values (e.g. date objects) keep PHP's own comparison
+			return $left <=> $right;
 		}
 
 		/**
@@ -454,7 +474,7 @@
 					continue;
 				}
 
-				if ($needle == $candidate) {
+				if (self::compareValues($needle, $candidate) === 0) {
 					return true;
 				}
 			}
@@ -463,7 +483,7 @@
 		}
 
 		/**
-		 * Evaluates +, -, * or /; NULL when either operand is NULL, as in SQL.
+		 * Evaluates +, -, * or / as MySQL does: NULL when either operand is NULL or on division by zero.
 		 * @param AstTerm|AstFactor $ast The arithmetic node
 		 * @param list<array<string, mixed>> $contents The full row dataset (used by aggregate functions)
 		 * @param array<string, mixed> $row The data row to evaluate against
@@ -481,6 +501,10 @@
 
 			$left = self::toNumber($left);
 			$right = self::toNumber($right);
+
+			if ($ast->getOperator() === '/' && $right == 0) {
+				return null;
+			}
 
 			return match ($ast->getOperator()) {
 				'+'     => $left + $right,
@@ -637,10 +661,8 @@
 		}
 		
 		/**
-		 * Coerces a mixed evaluation result to int|float for arithmetic operations.
-		 * Integers are returned as-is to preserve PHP's native int arithmetic.
-		 * Numeric strings and floats are cast to float.
-		 * Other non-numeric values (bool, non-numeric string) are treated as zero; callers handle NULL first.
+		 * Converts a value to a number as MySQL does: integers as-is, booleans as 1/0, numeric strings and floats
+		 * to float, and other strings by their leading number ('12abc' is 12, 'abc' is 0). Callers handle NULL first.
 		 * @param mixed $value
 		 * @return int|float
 		 */
@@ -648,9 +670,17 @@
 			if (is_int($value)) {
 				return $value;
 			}
+
+			if (is_bool($value)) {
+				return $value ? 1 : 0;
+			}
 			
 			if (is_numeric($value)) {
 				return (float)$value;
+			}
+
+			if (is_string($value) && preg_match('/^\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?/', $value, $match)) {
+				return (float)$match[0];
 			}
 			
 			return 0;
