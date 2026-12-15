@@ -145,12 +145,13 @@
 		 *
 		 * Rules, in order of precedence:
 		 *   1. No join conditions → cross join (cartesian product).
-		 *   2. JSON stage with a scalar filter condition on the JSON range → inner join.
+		 *   2. JSON range marked required (an unconditional `exists(j)` in the WHERE clause) → inner join.
+		 *   3. JSON stage with a scalar filter condition on the JSON range → inner join.
 		 *      Any filter (e.g. `j.status = "active"`) applied to a left-joined range
 		 *      eliminates unmatched rows anyway, so left join would be misleading.
-		 *   3. JSON stage with IS NOT NULL on the JSON range in the WHERE clause → inner join.
+		 *   4. JSON stage with IS NOT NULL on the JSON range in the WHERE clause → inner join.
 		 *      The user is explicitly asserting the JSON side must contribute a value.
-		 *   4. Everything else → left join (enrichment: DB rows are preserved even when
+		 *   5. Everything else → left join (enrichment: DB rows are preserved even when
 		 *      the JSON source has no matching record).
 		 *
 		 * @return string One of 'cross', 'inner', or 'left'
@@ -167,6 +168,11 @@
 			// DB-to-DB join type is handled by QuelToSQLRetrieve, not here.
 			if (!$this->range instanceof AstRangeJsonSource) {
 				return 'left';
+			}
+
+			// Required range: ExistsOptimizer marks a JSON range required for an unconditional exists()
+			if ($this->range->isRequired()) {
+				return 'inner';
 			}
 
 			// Signal 1: a scalar filter condition on the JSON range exists.
