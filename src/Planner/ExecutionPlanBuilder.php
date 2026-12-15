@@ -135,7 +135,9 @@
 						break;
 						
 					case 'inner':
-						if ($stage->getQuery()->getConditions() !== null) {
+						if ($otherRange->isRequired()) {
+							$joinReason = 'exists() on JSON range requires a match';
+						} elseif ($stage->getQuery()->getConditions() !== null) {
 							$joinReason = 'scalar filter on JSON field requires a match';
 						} else {
 							$joinReason = 'IS NOT NULL on JSON field requires a match';
